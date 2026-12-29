@@ -341,6 +341,26 @@ fun[exp] fmt_float_text(f: flt): str = {
     return exp_parts_to_fixed(sign, mant, actual_exp, true);
 };
 
+// Exact mathematical comparison of a signed i64 against an IEEE-754 f64.
+// Returns -1 (iv < fv), 0 (iv == fv), 1 (iv > fv), or -2 if fv is NaN.
+fun[exp] num_cmp_int_flt(iv: int, fv: flt): int = {
+    if (.is_nan(fv)) { return 0 - 2; };
+    if (.is_inf(fv)) {
+        if (fv > 0.0) { return 0 - 1; };
+        return 1;
+    };
+    var pos_lim: flt = .flt_from_bits(4890909195324358656); // +2^63 exact
+    var neg_lim: flt = 0.0 - pos_lim; // -2^63 exact
+    if (fv >= pos_lim) { return 0 - 1; };
+    if (fv < neg_lim) { return 1; };
+    var fl: flt = .flt_floor_f(fv);
+    var fi: int = .flt_to_int(fl);
+    if (iv < fi) { return 0 - 1; };
+    if (iv > fi) { return 1; };
+    if (fv == fl) { return 0; };
+    return 0 - 1;
+};
+
 // RFC 8785 (JCS) ECMAScript-compatible shortest number formatting.
 fun[exp] fmt_float_jcs(f: flt): str = {
     if (.is_nan(f)) { return "NaN"; };

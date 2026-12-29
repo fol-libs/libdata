@@ -1,4 +1,4 @@
-// RFC 7396 JSON Merge Patch implementation.
+// RFC 7396 JSON Merge Patch implementation with bounded and convenience entrypoints.
 
 pro merge_patch_node(
     out[mut, bor]: core::Doc,
@@ -6,7 +6,11 @@ pro merge_patch_node(
     target_id: int,
     patch[bor]: core::Doc,
     patch_id: int,
+    depth: int,
 ): int = {
+    if (depth >= 1024) {
+        return core::add_null(out, core::span_empty());
+    };
     if (core::kind_of(patch, patch_id) != core::KIND_OBJECT) {
         return core::clone_subtree(out, patch, patch_id);
     };
@@ -31,12 +35,89 @@ pro merge_patch_node(
             if (target_id >= 0 and core::kind_of(target, target_id) == core::KIND_OBJECT) {
                 existing_t = core::get_key(target, target_id, pk);
             };
-            var merged_child: int = merge_patch_node(out, target, existing_t, patch, pv);
+            var merged_child: int = merge_patch_node(out, target, existing_t, patch, pv, depth + 1);
             core::object_set(out, res_id, pk, ksp, merged_child) || on(_e) {};
         };
         i = i + 1;
     };
     return res_id;
+};
+
+pro merge_patch_node_budgeted(
+    out[mut, bor]: core::Doc,
+    target[bor]: core::Doc,
+    target_id: int,
+    patch[bor]: core::Doc,
+    patch_id: int,
+    depth: int,
+    budget[mut, bor]: core::Budget,
+): int / core::DataError = {
+    core::check_depth([bor]budget.limits, core::span_empty(), "", depth) || report;
+    if (core::kind_of(patch, patch_id) != core::KIND_OBJECT) {
+        var cid: int = core::clone_subtree_budgeted(
+            out,
+            patch,
+            patch_id,
+            depth,
+            false,
+            budget,
+            core::span_empty(),
+            "",
+        ) || report;
+        return cid;
+    };
+
+    var[mut] res_id: int = core::none_id();
+    if (target_id >= 0 and core::kind_of(target, target_id) == core::KIND_OBJECT) {
+        res_id = core::clone_subtree_budgeted(
+            out,
+            target,
+            target_id,
+            depth,
+            false,
+            budget,
+            core::span_empty(),
+            "",
+        ) || report;
+    } else {
+        core::charge_node(budget, core::span_empty(), "", 0) || report;
+        res_id = core::push_object(out, {}, core::span_empty(), budget.limits.track_spans);
+    };
+
+    var pn: int = .len(patch.nodes[patch_id].pairs);
+    var[mut] i: int = 0;
+    while (i < pn) {
+        var pk: str = patch.nodes[patch_id].pairs[i].key;
+        var pv: int = patch.nodes[patch_id].pairs[i].val;
+        var ksp: core::Span = patch.nodes[patch_id].pairs[i].key_span;
+        if (core::kind_of(patch, pv) == core::KIND_NULL) {
+            var _rem: bol = core::object_remove(out, res_id, pk) || report;
+        } else {
+            var[mut] existing_t: int = core::none_id();
+            if (target_id >= 0 and core::kind_of(target, target_id) == core::KIND_OBJECT) {
+                existing_t = core::get_key(target, target_id, pk);
+            };
+            var merged_child: int = merge_patch_node_budgeted(out, target, existing_t, patch, pv, depth + 1, budget) || report;
+            core::charge_bytes(budget, ksp, pk, .len(pk)) || report;
+            core::object_set(out, res_id, pk, ksp, merged_child) || report;
+            core::check_keys([bor]budget.limits, ksp, pk, core::len_of([bor]out, res_id)) || report;
+        };
+        i = i + 1;
+    };
+    return res_id;
+};
+
+pro[exp] merge_patch_with_limits(
+    target[bor]: core::Doc,
+    target_id: int,
+    patch[bor]: core::Doc,
+    patch_id: int,
+    limits[bor]: core::Limits,
+): core::Doc / core::DataError = {
+    var[mut] budget: core::Budget = core::budget_new(limits, 0);
+    var[mut] out: core::Doc = core::doc_new();
+    out.root = merge_patch_node_budgeted([mut, bor]out, target, target_id, patch, patch_id, 0, [mut, bor]budget) || report;
+    return out;
 };
 
 pro[exp] merge_patch(
@@ -46,6 +127,6 @@ pro[exp] merge_patch(
     patch_id: int,
 ): core::Doc = {
     var[mut] out: core::Doc = core::doc_new();
-    out.root = merge_patch_node([mut, bor]out, target, target_id, patch, patch_id);
+    out.root = merge_patch_node([mut, bor]out, target, target_id, patch, patch_id, 0);
     return out;
 };

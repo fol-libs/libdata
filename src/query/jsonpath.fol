@@ -1,4 +1,52 @@
-// RFC 9535 simplified JSONPath compiler and evaluator.
+// RFC 9535 JSONPath compiler and evaluator with full compound filter AST and bracketed descendants.
+
+con FV_NONE: int = 0;
+con FV_REL: int = 1;
+con FV_ABS: int = 2;
+con FV_NULL: int = 3;
+con FV_BOOL: int = 4;
+con FV_INT: int = 5;
+con FV_FLT: int = 6;
+con FV_STR: int = 7;
+
+con FOP_OR: int = 1;
+con FOP_AND: int = 2;
+con FOP_NOT: int = 3;
+con FOP_EXISTS: int = 4;
+con FOP_EQ: int = 5;
+con FOP_NE: int = 6;
+con FOP_LT: int = 7;
+con FOP_LE: int = 8;
+con FOP_GT: int = 9;
+con FOP_GE: int = 10;
+
+typ[exp] FilterStep: rec = {
+    is_index: bol,
+    name: str,
+    index: int,
+};
+
+typ[exp] FilterVal: rec = {
+    kind: int,
+    steps: vec[FilterStep],
+    bol_val: bol,
+    int_val: int,
+    flt_val: flt,
+    str_val: str,
+};
+
+typ[exp] FilterNode: rec = {
+    op: int,
+    left: int,
+    right: int,
+    lhs: FilterVal,
+    rhs: FilterVal,
+};
+
+typ[exp] FilterExpr: rec = {
+    nodes: vec[FilterNode],
+    root: int,
+};
 
 typ[exp] PathSeg: ent = {
     con Child: str;
@@ -6,9 +54,10 @@ typ[exp] PathSeg: ent = {
     con Wildcard;
     con Slice: vec[int];
     con Descendant: str;
+    con DescendantAll;
     con UnionNames: vec[str];
     con UnionIndices: vec[int];
-    con FilterEq: vec[str];
+    con Filter: FilterExpr;
 };
 
 typ[exp] JsonPath: rec = {
@@ -21,6 +70,33 @@ typ[exp] QueryMatch: rec = {
     pointer: str,
 };
 
+typ ParsedBracketStr: rec = {
+    val: str,
+    next_pos: int,
+};
+
+typ FpValRes: rec = {
+    val: FilterVal,
+    pos: int,
+};
+
+typ FpNodeRes: rec = {
+    node_id: int,
+    pos: int,
+    nodes: vec[FilterNode],
+};
+
+fun filter_val_none(): FilterVal = {
+    return {
+        kind = FV_NONE,
+        steps = {},
+        bol_val = false,
+        int_val = 0,
+        flt_val = 0.0,
+        str_val = "",
+    };
+};
+
 fun is_jp_ident_char(c: int): bol = {
     return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45 or c >= 128;
 };
@@ -28,34 +104,87 @@ fun is_jp_ident_char(c: int): bol = {
 fun jp_skip_ws(b[bor]: vec[u8], pos: int): int = {
     var n: int = .len(b);
     var[mut] i: int = pos;
-    while (i < n and (core::u8_to_int(b[i]) == 32 or core::u8_to_int(b[i]) == 9)) {
-        i = i + 1;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 32 or c == 9 or c == 10 or c == 13) { i = i + 1; } else { break; };
     };
     return i;
 };
 
-typ ParsedBracketStr: rec = {
-    val: str,
-    next_pos: int,
-};
-
-fun jp_parse_quoted(b[bor]: vec[u8], start: int, raw: str): ParsedBracketStr / core::DataError = {
-    var n: int = .len(b);
+// Decode RFC 9535 single- or double-quoted string with full escape and UTF-16 surrogate pair support.
+fun jp_parse_quoted(b[bor]: vec[u8], start: int, hi: int, raw: str): ParsedBracketStr / core::DataError = {
+    if (start >= hi) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "expected quoted string in JSONPath");
+    };
     var q: int = core::u8_to_int(b[start]);
+    if (q != 39 and q != 34) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "expected quote in JSONPath string");
+    };
     var[mut] i: int = start + 1;
     var[mut] out: vec[u8] = {};
-    while (i < n) {
+    while (i < hi) {
         var c: int = core::u8_to_int(b[i]);
         if (c == q) {
             return { val = .str_from_bytes([mov]out), next_pos = i + 1 };
         };
-        if (c == 92 and i + 1 < n) {
+        if (c < 32) {
+            report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "unescaped control character in JSONPath string");
+        };
+        if (c == 92) {
+            if (i + 1 >= hi) {
+                report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "unterminated escape in JSONPath string");
+            };
             var e: int = core::u8_to_int(b[i + 1]);
-            if (e == 110) { out.push(core::to_u8(10)); }
-            else if (e == 114) { out.push(core::to_u8(13)); }
-            else if (e == 116) { out.push(core::to_u8(9)); }
-            else { out.push(b[i + 1]); };
-            i = i + 2;
+            if (e == 98) { out.push(core::to_u8(8)); i = i + 2; }
+            else if (e == 102) { out.push(core::to_u8(12)); i = i + 2; }
+            else if (e == 110) { out.push(core::to_u8(10)); i = i + 2; }
+            else if (e == 114) { out.push(core::to_u8(13)); i = i + 2; }
+            else if (e == 116) { out.push(core::to_u8(9)); i = i + 2; }
+            else if (e == 39) { out.push(core::to_u8(39)); i = i + 2; }
+            else if (e == 34) { out.push(core::to_u8(34)); i = i + 2; }
+            else if (e == 92) { out.push(core::to_u8(92)); i = i + 2; }
+            else if (e == 47) { out.push(core::to_u8(47)); i = i + 2; }
+            else if (e == 117) {
+                if (i + 6 > hi) {
+                    report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "truncated \\uXXXX escape in JSONPath");
+                };
+                var cp0: int = core::parse_hex_range(b, i + 2, 4);
+                if (cp0 < 0) {
+                    report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "invalid \\uXXXX hex escape in JSONPath");
+                };
+                var[mut] cp: int = cp0;
+                i = i + 6;
+                if (core::is_high_surrogate(cp0)) {
+                    if (i + 6 > hi or core::u8_to_int(b[i]) != 92 or core::u8_to_int(b[i + 1]) != 117) {
+                        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "unpaired high surrogate in JSONPath string");
+                    };
+                    var lo: int = core::parse_hex_range(b, i + 2, 4);
+                    if (lo < 0 or not core::is_low_surrogate(lo)) {
+                        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "invalid low surrogate in JSONPath string");
+                    };
+                    cp = core::decode_surrogate_pair(cp0, lo);
+                    i = i + 6;
+                } else if (core::is_low_surrogate(cp0)) {
+                    report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "unpaired low surrogate in JSONPath string");
+                };
+                if (cp < 128) {
+                    out.push(core::to_u8(cp));
+                } else if (cp < 2048) {
+                    out.push(core::to_u8(192 + .shr(cp, 6)));
+                    out.push(core::to_u8(128 + .bit_and(cp, 63)));
+                } else if (cp < 65536) {
+                    out.push(core::to_u8(224 + .shr(cp, 12)));
+                    out.push(core::to_u8(128 + .bit_and(.shr(cp, 6), 63)));
+                    out.push(core::to_u8(128 + .bit_and(cp, 63)));
+                } else {
+                    out.push(core::to_u8(240 + .shr(cp, 18)));
+                    out.push(core::to_u8(128 + .bit_and(.shr(cp, 12), 63)));
+                    out.push(core::to_u8(128 + .bit_and(.shr(cp, 6), 63)));
+                    out.push(core::to_u8(128 + .bit_and(cp, 63)));
+                };
+            } else {
+                report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "invalid escape sequence in JSONPath string");
+            };
         } else {
             out.push(b[i]);
             i = i + 1;
@@ -64,94 +193,476 @@ fun jp_parse_quoted(b[bor]: vec[u8], start: int, raw: str): ParsedBracketStr / c
     report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "unterminated quoted string in JSONPath");
 };
 
-// Parse [?@.field op literal] or [?@.field] filter inside brackets.
-fun jp_parse_filter(b[bor]: vec[u8], lo: int, hi: int, raw: str): vec[str] / core::DataError = {
-    var[mut] i: int = jp_skip_ws(b, lo);
-    if (i >= hi or core::u8_to_int(b[i]) != 64) {
-        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "JSONPath filter must start with '@'");
-    };
-    i = i + 1;
-    var[mut] field: str = "";
-    if (i < hi and core::u8_to_int(b[i]) == 46) {
-        i = i + 1;
-        var fs: int = i;
-        while (i < hi and is_jp_ident_char(core::u8_to_int(b[i]))) { i = i + 1; };
-        field = .str_from_bytes(core::bytes_slice(b, fs, i));
-    } else if (i < hi and core::u8_to_int(b[i]) == 91) {
-        i = jp_skip_ws(b, i + 1);
-        var qs: ParsedBracketStr = jp_parse_quoted(b, i, raw) || report;
-        field = qs.val;
-        i = jp_skip_ws(b, qs.next_pos);
-        if (i >= hi or core::u8_to_int(b[i]) != 93) {
-            report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "expected ']' in filter field selector");
-        };
-        i = i + 1;
-    } else {
-        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "expected field selector after '@' in filter");
-    };
-
-    i = jp_skip_ws(b, i);
-    var[mut] res: vec[str] = {};
-    if (i >= hi) {
-        res.push("exists");
-        res.push(field);
-        res.push("");
-        res.push("");
-        return res;
-    };
-
-    var[mut] op: str = "";
-    var c0: int = core::u8_to_int(b[i]);
-    var[mut] c1: int = 0;
-    if (i + 1 < hi) { c1 = core::u8_to_int(b[i + 1]); };
-    if (c0 == 61 and c1 == 61) { op = "=="; i = i + 2; }
-    else if (c0 == 33 and c1 == 61) { op = "!="; i = i + 2; }
-    else if (c0 == 60 and c1 == 61) { op = "<="; i = i + 2; }
-    else if (c0 == 62 and c1 == 61) { op = ">="; i = i + 2; }
-    else if (c0 == 60) { op = "<"; i = i + 1; }
-    else if (c0 == 62) { op = ">"; i = i + 1; }
-    else {
-        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "unsupported JSONPath filter operator");
-    };
-
-    i = jp_skip_ws(b, i);
-    if (i >= hi) {
-        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "missing literal in JSONPath filter");
-    };
-    var lc: int = core::u8_to_int(b[i]);
-    var[mut] lkind: str = "";
-    var[mut] lval: str = "";
-    if (lc == 39 or lc == 34) {
-        var qs: ParsedBracketStr = jp_parse_quoted(b, i, raw) || report;
-        lkind = "str";
-        lval = qs.val;
-    } else {
-        var raw_lit: str = std::strn::trim(.str_from_bytes(core::bytes_slice(b, i, hi)));
-        if (raw_lit == "true" or raw_lit == "false") {
-            lkind = "bool";
-            lval = raw_lit;
-        } else if (raw_lit == "null") {
-            lkind = "null";
-            lval = "null";
-        } else {
-            lkind = "num";
-            lval = raw_lit;
-        };
-    };
-    res.push(op);
-    res.push(field);
-    res.push(lkind);
-    res.push(lval);
-    return res;
-};
-
 fun parse_opt_signed_int(s: str): opt[int] = {
     var t: str = std::strn::trim(s);
     if (.len(t) == 0) { return nil; };
     return core::parse_i64_radix(t, 10, true);
 };
 
-// Compile an RFC 9535 simplified JSONPath expression starting with '$'.
+fun jp_match_kw(b[bor]: vec[u8], pos: int, hi: int, kw: str): bol = {
+    var kb: vec[u8] = .str_bytes(kw);
+    var kn: int = .len(kb);
+    if (pos + kn > hi) { return false; };
+    var[mut] i: int = 0;
+    while (i < kn) {
+        if (b[pos + i] != kb[i]) { return false; };
+        i = i + 1;
+    };
+    if (pos + kn < hi and is_jp_ident_char(core::u8_to_int(b[pos + kn]))) {
+        return false;
+    };
+    return true;
+};
+
+fun jp_is_filter_delim(c: int): bol = {
+    return c == 32 or c == 9 or c == 10 or c == 13 or c == 41 or c == 38 or c == 124 or c == 61 or c == 33 or c == 60 or c == 62;
+};
+
+// Parse singular query path (@... or $...) inside a filter expression.
+fun jp_parse_filter_path(b[bor]: vec[u8], start: int, hi: int, raw: str): FpValRes / core::DataError = {
+    var sig: int = core::u8_to_int(b[start]);
+    var[mut] kind: int = FV_REL;
+    if (sig == 36) { kind = FV_ABS; };
+    var[mut] i: int = start + 1;
+    var[mut] steps: vec[FilterStep] = {};
+
+    while (i < hi) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 46) {
+            i = i + 1;
+            var ns: int = i;
+            while (i < hi and is_jp_ident_char(core::u8_to_int(b[i]))) { i = i + 1; };
+            if (i == ns) {
+                report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "expected property name in filter path");
+            };
+            var name: str = .str_from_bytes(core::bytes_slice(b, ns, i));
+            var st: FilterStep = { is_index = false, name = name, index = 0 };
+            steps.push([mov]st);
+        } else if (c == 91) {
+            var k: int = jp_skip_ws(b, i + 1);
+            if (k >= hi) {
+                report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "unterminated '[' in filter path");
+            };
+            var kb: int = core::u8_to_int(b[k]);
+            if (kb == 39 or kb == 34) {
+                var qs: ParsedBracketStr = jp_parse_quoted(b, k, hi, raw) || report;
+                var end_b: int = jp_skip_ws(b, qs.next_pos);
+                if (end_b >= hi or core::u8_to_int(b[end_b]) != 93) {
+                    report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "expected ']' in filter path");
+                };
+                var st: FilterStep = { is_index = false, name = qs.val, index = 0 };
+                steps.push([mov]st);
+                i = end_b + 1;
+            } else {
+                var ns: int = k;
+                while (k < hi and core::u8_to_int(b[k]) != 93) { k = k + 1; };
+                if (k >= hi) {
+                    report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "unterminated '[' in filter path");
+                };
+                var idx_s: str = .str_from_bytes(core::bytes_slice(b, ns, k));
+                when(parse_opt_signed_int(idx_s)) {
+                    on(iv) {
+                        var st: FilterStep = { is_index = true, name = "", index = iv };
+                        steps.push([mov]st);
+                    }
+                    * { report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "invalid index in filter path"); }
+                };
+                i = k + 1;
+            };
+        } else {
+            break;
+        };
+    };
+
+    var v: FilterVal = {
+        kind = kind,
+        steps = [mov]steps,
+        bol_val = false,
+        int_val = 0,
+        flt_val = 0.0,
+        str_val = "",
+    };
+    return { val = [mov]v, pos = i };
+};
+
+// Parse strict JSON number literal inside a filter expression at compile time.
+fun jp_parse_filter_number(b[bor]: vec[u8], start: int, hi: int, raw: str): FpValRes / core::DataError = {
+    var[mut] i: int = start;
+    if (i < hi and core::u8_to_int(b[i]) == 45) { i = i + 1; };
+    if (i >= hi) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "invalid number literal in JSONPath filter");
+    };
+    var d0: int = core::u8_to_int(b[i]);
+    if (d0 == 48) {
+        i = i + 1;
+        if (i < hi and core::u8_to_int(b[i]) >= 48 and core::u8_to_int(b[i]) <= 57) {
+            report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "leading zero in JSONPath filter number");
+        };
+    } else if (d0 >= 49 and d0 <= 57) {
+        while (i < hi and core::u8_to_int(b[i]) >= 48 and core::u8_to_int(b[i]) <= 57) { i = i + 1; };
+    } else {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "invalid number literal in JSONPath filter");
+    };
+
+    var[mut] is_flt: bol = false;
+    if (i < hi and core::u8_to_int(b[i]) == 46) {
+        is_flt = true;
+        i = i + 1;
+        var fs: int = i;
+        while (i < hi and core::u8_to_int(b[i]) >= 48 and core::u8_to_int(b[i]) <= 57) { i = i + 1; };
+        if (i == fs) {
+            report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "missing fractional digits in JSONPath filter number");
+        };
+    };
+    if (i < hi and (core::u8_to_int(b[i]) == 101 or core::u8_to_int(b[i]) == 69)) {
+        is_flt = true;
+        i = i + 1;
+        if (i < hi and (core::u8_to_int(b[i]) == 43 or core::u8_to_int(b[i]) == 45)) { i = i + 1; };
+        var es: int = i;
+        while (i < hi and core::u8_to_int(b[i]) >= 48 and core::u8_to_int(b[i]) <= 57) { i = i + 1; };
+        if (i == es) {
+            report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "missing exponent digits in JSONPath filter number");
+        };
+    };
+    if (i < hi and not jp_is_filter_delim(core::u8_to_int(b[i]))) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "invalid trailing characters in JSONPath filter number");
+    };
+
+    var num_s: str = .str_from_bytes(core::bytes_slice(b, start, i));
+    if (not is_flt) {
+        when(core::parse_i64_strict(num_s)) {
+            on(iv) {
+                var v: FilterVal = { kind = FV_INT, steps = {}, bol_val = false, int_val = iv, flt_val = 0.0, str_val = "" };
+                return { val = [mov]v, pos = i };
+            }
+            * {}
+        };
+    };
+    when(core::parse_f64_finite(num_s)) {
+        on(fv) {
+            var v: FilterVal = { kind = FV_FLT, steps = {}, bol_val = false, int_val = 0, flt_val = fv, str_val = "" };
+            return { val = [mov]v, pos = i };
+        }
+        * { report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "number literal out of f64 range in JSONPath filter"); }
+    };
+};
+
+// Parse a filter operand: singular query (@.../$...) or literal (string/bool/null/number).
+fun jp_parse_filter_val(b[bor]: vec[u8], pos: int, hi: int, raw: str): FpValRes / core::DataError = {
+    var i: int = jp_skip_ws(b, pos);
+    if (i >= hi) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "unexpected end of JSONPath filter expression");
+    };
+    var c: int = core::u8_to_int(b[i]);
+    if (c == 64 or c == 36) {
+        var r: FpValRes = jp_parse_filter_path(b, i, hi, raw) || report;
+        return r;
+    };
+    if (c == 39 or c == 34) {
+        var qs: ParsedBracketStr = jp_parse_quoted(b, i, hi, raw) || report;
+        var v: FilterVal = { kind = FV_STR, steps = {}, bol_val = false, int_val = 0, flt_val = 0.0, str_val = qs.val };
+        return { val = [mov]v, pos = qs.next_pos };
+    };
+    if (jp_match_kw(b, i, hi, "true")) {
+        var v: FilterVal = { kind = FV_BOOL, steps = {}, bol_val = true, int_val = 0, flt_val = 0.0, str_val = "" };
+        return { val = [mov]v, pos = i + 4 };
+    };
+    if (jp_match_kw(b, i, hi, "false")) {
+        var v: FilterVal = { kind = FV_BOOL, steps = {}, bol_val = false, int_val = 0, flt_val = 0.0, str_val = "" };
+        return { val = [mov]v, pos = i + 5 };
+    };
+    if (jp_match_kw(b, i, hi, "null")) {
+        var v: FilterVal = { kind = FV_NULL, steps = {}, bol_val = false, int_val = 0, flt_val = 0.0, str_val = "" };
+        return { val = [mov]v, pos = i + 4 };
+    };
+    if (c == 45 or (c >= 48 and c <= 57)) {
+        var r: FpValRes = jp_parse_filter_number(b, i, hi, raw) || report;
+        return r;
+    };
+    report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "unexpected token in JSONPath filter");
+};
+
+fun jp_parse_filter_or(
+    b[bor]: vec[u8],
+    pos: int,
+    hi: int,
+    raw: str,
+    nodes_in: vec[FilterNode],
+    depth: int,
+): FpNodeRes / core::DataError = {
+    if (depth >= 128) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "JSONPath filter nesting too deep");
+    };
+    var first: FpNodeRes = jp_parse_filter_and(b, pos, hi, raw, [mov]nodes_in, depth + 1) || report;
+    var[mut] cur_id: int = first.node_id;
+    var[mut] i: int = jp_skip_ws(b, first.pos);
+    var[mut] nodes: vec[FilterNode] = first.nodes;
+    while (i + 1 < hi and core::u8_to_int(b[i]) == 124 and core::u8_to_int(b[i + 1]) == 124) {
+        var rhs: FpNodeRes = jp_parse_filter_and(b, i + 2, hi, raw, [mov]nodes, depth + 1) || report;
+        nodes = rhs.nodes;
+        var nid: int = .len(nodes);
+        var nd: FilterNode = {
+            op = FOP_OR,
+            left = cur_id,
+            right = rhs.node_id,
+            lhs = filter_val_none(),
+            rhs = filter_val_none(),
+        };
+        nodes.push([mov]nd);
+        cur_id = nid;
+        i = jp_skip_ws(b, rhs.pos);
+    };
+    return { node_id = cur_id, pos = i, nodes = [mov]nodes };
+};
+
+fun jp_parse_filter_and(
+    b[bor]: vec[u8],
+    pos: int,
+    hi: int,
+    raw: str,
+    nodes_in: vec[FilterNode],
+    depth: int,
+): FpNodeRes / core::DataError = {
+    if (depth >= 128) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "JSONPath filter nesting too deep");
+    };
+    var first: FpNodeRes = jp_parse_filter_unary(b, pos, hi, raw, [mov]nodes_in, depth + 1) || report;
+    var[mut] cur_id: int = first.node_id;
+    var[mut] i: int = jp_skip_ws(b, first.pos);
+    var[mut] nodes: vec[FilterNode] = first.nodes;
+    while (i + 1 < hi and core::u8_to_int(b[i]) == 38 and core::u8_to_int(b[i + 1]) == 38) {
+        var rhs: FpNodeRes = jp_parse_filter_unary(b, i + 2, hi, raw, [mov]nodes, depth + 1) || report;
+        nodes = rhs.nodes;
+        var nid: int = .len(nodes);
+        var nd: FilterNode = {
+            op = FOP_AND,
+            left = cur_id,
+            right = rhs.node_id,
+            lhs = filter_val_none(),
+            rhs = filter_val_none(),
+        };
+        nodes.push([mov]nd);
+        cur_id = nid;
+        i = jp_skip_ws(b, rhs.pos);
+    };
+    return { node_id = cur_id, pos = i, nodes = [mov]nodes };
+};
+
+fun jp_parse_filter_unary(
+    b[bor]: vec[u8],
+    pos: int,
+    hi: int,
+    raw: str,
+    nodes_in: vec[FilterNode],
+    depth: int,
+): FpNodeRes / core::DataError = {
+    if (depth >= 128) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "JSONPath filter nesting too deep");
+    };
+    var i: int = jp_skip_ws(b, pos);
+    if (i >= hi) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "unexpected end of JSONPath filter");
+    };
+    var c: int = core::u8_to_int(b[i]);
+    if (c == 33) {
+        var sub: FpNodeRes = jp_parse_filter_unary(b, i + 1, hi, raw, [mov]nodes_in, depth + 1) || report;
+        var[mut] nodes: vec[FilterNode] = sub.nodes;
+        var nid: int = .len(nodes);
+        var nd: FilterNode = {
+            op = FOP_NOT,
+            left = sub.node_id,
+            right = 0 - 1,
+            lhs = filter_val_none(),
+            rhs = filter_val_none(),
+        };
+        nodes.push([mov]nd);
+        return { node_id = nid, pos = sub.pos, nodes = [mov]nodes };
+    };
+    if (c == 40) {
+        var sub: FpNodeRes = jp_parse_filter_or(b, i + 1, hi, raw, [mov]nodes_in, depth + 1) || report;
+        var after: int = jp_skip_ws(b, sub.pos);
+        if (after >= hi or core::u8_to_int(b[after]) != 41) {
+            report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "expected ')' in JSONPath filter");
+        };
+        return { node_id = sub.node_id, pos = after + 1, nodes = sub.nodes };
+    };
+
+    var lhs_r: FpValRes = jp_parse_filter_val(b, i, hi, raw) || report;
+    var op_pos: int = jp_skip_ws(b, lhs_r.pos);
+    var[mut] cmp_op: int = 0;
+    var[mut] after_op: int = op_pos;
+    if (op_pos < hi) {
+        var c0: int = core::u8_to_int(b[op_pos]);
+        var[mut] c1: int = 0;
+        if (op_pos + 1 < hi) { c1 = core::u8_to_int(b[op_pos + 1]); };
+        if (c0 == 61 and c1 == 61) { cmp_op = FOP_EQ; after_op = op_pos + 2; }
+        else if (c0 == 33 and c1 == 61) { cmp_op = FOP_NE; after_op = op_pos + 2; }
+        else if (c0 == 60 and c1 == 61) { cmp_op = FOP_LE; after_op = op_pos + 2; }
+        else if (c0 == 62 and c1 == 61) { cmp_op = FOP_GE; after_op = op_pos + 2; }
+        else if (c0 == 60) { cmp_op = FOP_LT; after_op = op_pos + 1; }
+        else if (c0 == 62) { cmp_op = FOP_GT; after_op = op_pos + 1; };
+    };
+
+    var[mut] nodes: vec[FilterNode] = nodes_in;
+    if (cmp_op > 0) {
+        var rhs_r: FpValRes = jp_parse_filter_val(b, after_op, hi, raw) || report;
+        var nid: int = .len(nodes);
+        var nd: FilterNode = {
+            op = cmp_op,
+            left = 0 - 1,
+            right = 0 - 1,
+            lhs = lhs_r.val,
+            rhs = rhs_r.val,
+        };
+        nodes.push([mov]nd);
+        return { node_id = nid, pos = rhs_r.pos, nodes = [mov]nodes };
+    };
+
+    if (lhs_r.val.kind != FV_REL and lhs_r.val.kind != FV_ABS) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "JSONPath filter existence test requires '@' or '$' query");
+    };
+    var nid: int = .len(nodes);
+    var nd: FilterNode = {
+        op = FOP_EXISTS,
+        left = 0 - 1,
+        right = 0 - 1,
+        lhs = lhs_r.val,
+        rhs = filter_val_none(),
+    };
+    nodes.push([mov]nd);
+    return { node_id = nid, pos = op_pos, nodes = [mov]nodes };
+};
+
+fun jp_compile_filter(b[bor]: vec[u8], lo: int, hi: int, raw: str): FilterExpr / core::DataError = {
+    var empty_nodes: vec[FilterNode] = {};
+    var res: FpNodeRes = jp_parse_filter_or(b, lo, hi, raw, [mov]empty_nodes, 0) || report;
+    var tail: int = jp_skip_ws(b, res.pos);
+    if (tail != hi) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), raw, "unexpected trailing tokens in JSONPath filter");
+    };
+    return { nodes = res.nodes, root = res.node_id };
+};
+
+// Parse a single bracket selector [...] into a PathSeg, rejecting trailing commas or junk.
+fun jp_parse_bracket_seg(b[bor]: vec[u8], inner_start: int, inner_end: int, expr: str): PathSeg / core::DataError = {
+    var k: int = jp_skip_ws(b, inner_start);
+    if (k >= inner_end) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "empty bracket selector in JSONPath");
+    };
+    var first_b: int = core::u8_to_int(b[k]);
+    if (first_b == 42) {
+        var after_star: int = jp_skip_ws(b, k + 1);
+        if (after_star != inner_end) {
+            report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "unexpected tokens after '*' in bracket selector");
+        };
+        return PathSeg::Wildcard;
+    };
+    if (first_b == 63) {
+        var fexpr: FilterExpr = jp_compile_filter(b, k + 1, inner_end, expr) || report;
+        return PathSeg::Filter([mov]fexpr);
+    };
+    if (first_b == 39 or first_b == 34) {
+        var[mut] names: vec[str] = {};
+        var[mut] cur: int = k;
+        while (true) {
+            var qs: ParsedBracketStr = jp_parse_quoted(b, cur, inner_end, expr) || report;
+            names.push(qs.val);
+            cur = jp_skip_ws(b, qs.next_pos);
+            if (cur >= inner_end) { break; };
+            if (core::u8_to_int(b[cur]) != 44) {
+                report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "expected ',' in JSONPath name union");
+            };
+            cur = jp_skip_ws(b, cur + 1);
+            if (cur >= inner_end) {
+                report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "trailing comma in JSONPath name union");
+            };
+        };
+        if (.len(names) == 1) {
+            return PathSeg::Child(names[0]);
+        };
+        return PathSeg::UnionNames([mov]names);
+    };
+
+    var body: str = std::strn::trim(.str_from_bytes(core::bytes_slice(b, k, inner_end)));
+    if (std::strn::find(body, ":") >= 0) {
+        var parts: vec[str] = std::strn::split(body, ":");
+        if (.len(parts) < 2 or .len(parts) > 3) {
+            report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "invalid slice selector: " + body);
+        };
+        var[mut] s_val: int = 0;
+        var[mut] e_val: int = 0;
+        var[mut] st_val: int = 1;
+        var[mut] flags: int = 0;
+        if (.len(std::strn::trim(parts[0])) > 0) {
+            when(parse_opt_signed_int(parts[0])) {
+                on(v) { s_val = v; flags = flags + 1; }
+                * { report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "invalid slice start"); }
+            };
+        };
+        if (.len(std::strn::trim(parts[1])) > 0) {
+            when(parse_opt_signed_int(parts[1])) {
+                on(v) { e_val = v; flags = flags + 2; }
+                * { report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "invalid slice end"); }
+            };
+        };
+        if (.len(parts) == 3 and .len(std::strn::trim(parts[2])) > 0) {
+            when(parse_opt_signed_int(parts[2])) {
+                on(v) { st_val = v; flags = flags + 4; }
+                * { report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "invalid slice step"); }
+            };
+        };
+        var[mut] sl: vec[int] = {};
+        sl.push(s_val);
+        sl.push(e_val);
+        sl.push(st_val);
+        sl.push(flags);
+        return PathSeg::Slice([mov]sl);
+    };
+    if (std::strn::find(body, ",") >= 0) {
+        var parts: vec[str] = std::strn::split(body, ",");
+        var[mut] idxs: vec[int] = {};
+        var[mut] pi: int = 0;
+        while (pi < .len(parts)) {
+            when(parse_opt_signed_int(parts[pi])) {
+                on(v) { idxs.push(v); }
+                * { report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "invalid index in union"); }
+            };
+            pi = pi + 1;
+        };
+        return PathSeg::UnionIndices([mov]idxs);
+    };
+    when(parse_opt_signed_int(body)) {
+        on(v) { return PathSeg::Index(v); }
+        * { report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "invalid bracket index: " + body); }
+    };
+};
+
+// Locate matching closing ']' for '[' at open_pos, respecting quoted strings and nested brackets.
+fun jp_find_matching_bracket(b[bor]: vec[u8], open_pos: int, expr: str): int / core::DataError = {
+    var n: int = .len(b);
+    var[mut] depth_b: int = 1;
+    var[mut] in_q: int = 0;
+    var[mut] j: int = open_pos + 1;
+    while (j < n and depth_b > 0) {
+        var cj: int = core::u8_to_int(b[j]);
+        if (in_q != 0) {
+            if (cj == 92 and j + 1 < n) { j = j + 2; }
+            else if (cj == in_q) { in_q = 0; j = j + 1; }
+            else { j = j + 1; };
+        } else {
+            if (cj == 39 or cj == 34) { in_q = cj; j = j + 1; }
+            else if (cj == 91) { depth_b = depth_b + 1; j = j + 1; }
+            else if (cj == 93) { depth_b = depth_b - 1; j = j + 1; }
+            else { j = j + 1; };
+        };
+    };
+    if (depth_b != 0) {
+        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "unterminated '[' in JSONPath");
+    };
+    return j - 1;
+};
+
+// Compile an RFC 9535 JSONPath expression starting with '$'.
 fun[exp] path_compile(expr: str): JsonPath / core::DataError = {
     var b: vec[u8] = .str_bytes(expr);
     var n: int = .len(b);
@@ -165,7 +676,7 @@ fun[exp] path_compile(expr: str): JsonPath / core::DataError = {
         var c: int = core::u8_to_int(b[i]);
         if (c == 46) {
             if (i + 1 < n and core::u8_to_int(b[i + 1]) == 46) {
-                // Recursive descent: ..name or ..* or ..['name'].
+                // Recursive descent: ..name, ..*, or ..[any bracket selector].
                 i = i + 2;
                 if (i >= n) {
                     report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "expected selector after '..'");
@@ -175,18 +686,11 @@ fun[exp] path_compile(expr: str): JsonPath / core::DataError = {
                     segs.push(PathSeg::Descendant(""));
                     i = i + 1;
                 } else if (dc == 91) {
-                    var bi: int = jp_skip_ws([bor]b, i + 1);
-                    if (bi < n and (core::u8_to_int(b[bi]) == 39 or core::u8_to_int(b[bi]) == 34)) {
-                        var qs: ParsedBracketStr = jp_parse_quoted([bor]b, bi, expr) || report;
-                        var end_b: int = jp_skip_ws([bor]b, qs.next_pos);
-                        if (end_b >= n or core::u8_to_int(b[end_b]) != 93) {
-                            report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "expected ']' after descendant name");
-                        };
-                        segs.push(PathSeg::Descendant(qs.val));
-                        i = end_b + 1;
-                    } else {
-                        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "expected quoted name in ..[...]");
-                    };
+                    var close_pos: int = jp_find_matching_bracket([bor]b, i, expr) || report;
+                    var bseg: PathSeg = jp_parse_bracket_seg([bor]b, i + 1, close_pos, expr) || report;
+                    segs.push(PathSeg::DescendantAll);
+                    segs.push([mov]bseg);
+                    i = close_pos + 1;
                 } else {
                     var ns: int = i;
                     while (i < n and is_jp_ident_char(core::u8_to_int(b[i]))) { i = i + 1; };
@@ -216,112 +720,10 @@ fun[exp] path_compile(expr: str): JsonPath / core::DataError = {
                 };
             };
         } else if (c == 91) {
-            // Bracket selector: [*], [?filter], ['a','b'], [start:end:step], [0,2].
-            var inner_start: int = i + 1;
-            var[mut] depth_b: int = 1;
-            var[mut] in_q: int = 0;
-            var[mut] j: int = inner_start;
-            while (j < n and depth_b > 0) {
-                var cj: int = core::u8_to_int(b[j]);
-                if (in_q != 0) {
-                    if (cj == 92 and j + 1 < n) { j = j + 2; }
-                    else if (cj == in_q) { in_q = 0; j = j + 1; }
-                    else { j = j + 1; };
-                } else {
-                    if (cj == 39 or cj == 34) { in_q = cj; j = j + 1; }
-                    else if (cj == 91) { depth_b = depth_b + 1; j = j + 1; }
-                    else if (cj == 93) { depth_b = depth_b - 1; j = j + 1; }
-                    else { j = j + 1; };
-                };
-            };
-            if (depth_b != 0) {
-                report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "unterminated '[' in JSONPath");
-            };
-            var inner_end: int = j - 1;
-            var k: int = jp_skip_ws([bor]b, inner_start);
-            if (k >= inner_end) {
-                report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "empty bracket selector in JSONPath");
-            };
-            var first_b: int = core::u8_to_int(b[k]);
-            if (first_b == 42) {
-                segs.push(PathSeg::Wildcard);
-            } else if (first_b == 63) {
-                var fspec: vec[str] = jp_parse_filter([bor]b, k + 1, inner_end, expr) || report;
-                segs.push(PathSeg::FilterEq([mov]fspec));
-            } else if (first_b == 39 or first_b == 34) {
-                var[mut] names: vec[str] = {};
-                var[mut] cur: int = k;
-                while (cur < inner_end) {
-                    var qs: ParsedBracketStr = jp_parse_quoted([bor]b, cur, expr) || report;
-                    names.push(qs.val);
-                    cur = jp_skip_ws([bor]b, qs.next_pos);
-                    if (cur < inner_end) {
-                        if (core::u8_to_int(b[cur]) != 44) {
-                            report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "expected ',' in JSONPath name union");
-                        };
-                        cur = jp_skip_ws([bor]b, cur + 1);
-                    };
-                };
-                if (.len(names) == 1) {
-                    segs.push(PathSeg::Child(names[0]));
-                } else {
-                    segs.push(PathSeg::UnionNames([mov]names));
-                };
-            } else {
-                var body: str = std::strn::trim(.str_from_bytes(core::bytes_slice([bor]b, k, inner_end)));
-                if (std::strn::find(body, ":") >= 0) {
-                    var parts: vec[str] = std::strn::split(body, ":");
-                    if (.len(parts) < 2 or .len(parts) > 3) {
-                        report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "invalid slice selector: " + body);
-                    };
-                    var[mut] s_val: int = 0;
-                    var[mut] e_val: int = 0;
-                    var[mut] st_val: int = 1;
-                    var[mut] flags: int = 0;
-                    if (.len(std::strn::trim(parts[0])) > 0) {
-                        when(parse_opt_signed_int(parts[0])) {
-                            on(v) { s_val = v; flags = flags + 1; }
-                            * { report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "invalid slice start"); }
-                        };
-                    };
-                    if (.len(std::strn::trim(parts[1])) > 0) {
-                        when(parse_opt_signed_int(parts[1])) {
-                            on(v) { e_val = v; flags = flags + 2; }
-                            * { report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "invalid slice end"); }
-                        };
-                    };
-                    if (.len(parts) == 3 and .len(std::strn::trim(parts[2])) > 0) {
-                        when(parse_opt_signed_int(parts[2])) {
-                            on(v) { st_val = v; flags = flags + 4; }
-                            * { report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "invalid slice step"); }
-                        };
-                    };
-                    var[mut] sl: vec[int] = {};
-                    sl.push(s_val);
-                    sl.push(e_val);
-                    sl.push(st_val);
-                    sl.push(flags);
-                    segs.push(PathSeg::Slice([mov]sl));
-                } else if (std::strn::find(body, ",") >= 0) {
-                    var parts: vec[str] = std::strn::split(body, ",");
-                    var[mut] idxs: vec[int] = {};
-                    var[mut] pi: int = 0;
-                    while (pi < .len(parts)) {
-                        when(parse_opt_signed_int(parts[pi])) {
-                            on(v) { idxs.push(v); }
-                            * { report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "invalid index in union"); }
-                        };
-                        pi = pi + 1;
-                    };
-                    segs.push(PathSeg::UnionIndices([mov]idxs));
-                } else {
-                    when(parse_opt_signed_int(body)) {
-                        on(v) { segs.push(PathSeg::Index(v)); }
-                        * { report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "invalid bracket index: " + body); }
-                    };
-                };
-            };
-            i = j;
+            var close_pos: int = jp_find_matching_bracket([bor]b, i, expr) || report;
+            var bseg: PathSeg = jp_parse_bracket_seg([bor]b, i + 1, close_pos, expr) || report;
+            segs.push([mov]bseg);
+            i = close_pos + 1;
         } else {
             report core::make_error(core::ErrorKind::InvalidPath, core::span_empty(), expr, "unexpected character in JSONPath");
         };
@@ -329,75 +731,213 @@ fun[exp] path_compile(expr: str): JsonPath / core::DataError = {
     return { raw = expr, segments = [mov]segs };
 };
 
-fun match_filter_node(doc[bor]: core::Doc, nid: int, fspec[bor]: vec[str]): bol = {
-    if (.len(fspec) < 4) { return false; };
-    if (core::kind_of(doc, nid) != core::KIND_OBJECT) { return false; };
-    var op: str = fspec[0];
-    var field: str = fspec[1];
-    var lkind: str = fspec[2];
-    var lval: str = fspec[3];
-    var fv: int = core::get_key(doc, nid, field);
-    if (op == "exists") { return fv >= 0; };
-    if (fv < 0) { return false; };
+// Resolved runtime value during filter evaluation.
+typ EvalVal: rec = {
+    exists: bol,
+    doc_nid: int,
+    kind: int, // 0=none, 3=null, 4=bool, 5=int, 6=flt, 7=str, 8=container
+    bol_val: bol,
+    int_val: int,
+    flt_val: flt,
+    str_val: str,
+};
 
-    if (lkind == "null") {
-        var is_n: bol = core::is_null(doc, fv);
-        if (op == "==") { return is_n; };
-        if (op == "!=") { return not is_n; };
-        return false;
+fun eval_val_from_doc(doc[bor]: core::Doc, nid: int): EvalVal = {
+    if (nid < 0 or nid >= .len(doc.nodes)) {
+        return { exists = false, doc_nid = 0 - 1, kind = 0, bol_val = false, int_val = 0, flt_val = 0.0, str_val = "" };
     };
-    if (lkind == "bool") {
-        var want: bol = lval == "true";
-        when(core::as_bool(doc, fv)) {
-            on(v) {
-                if (op == "==") { return v == want; };
-                if (op == "!=") { return v != want; };
-                return false;
-            }
-            * { return op == "!="; }
-        };
+    var k: int = doc.nodes[nid].kind;
+    when(k) {
+        case(core::KIND_NULL) {
+            return { exists = true, doc_nid = nid, kind = FV_NULL, bol_val = false, int_val = 0, flt_val = 0.0, str_val = "" };
+        }
+        case(core::KIND_BOOL) {
+            return { exists = true, doc_nid = nid, kind = FV_BOOL, bol_val = doc.nodes[nid].bol_val, int_val = 0, flt_val = 0.0, str_val = "" };
+        }
+        case(core::KIND_INT) {
+            return { exists = true, doc_nid = nid, kind = FV_INT, bol_val = false, int_val = doc.nodes[nid].int_val, flt_val = 0.0, str_val = "" };
+        }
+        case(core::KIND_FLT) {
+            return { exists = true, doc_nid = nid, kind = FV_FLT, bol_val = false, int_val = 0, flt_val = doc.nodes[nid].flt_val, str_val = "" };
+        }
+        case(core::KIND_STR) {
+            var[mut] s: str = doc.nodes[nid].str_val;
+            if (doc.nodes[nid].is_raw_bytes) { s = .str_from_bytes(doc.nodes[nid].raw_bytes); };
+            return { exists = true, doc_nid = nid, kind = FV_STR, bol_val = false, int_val = 0, flt_val = 0.0, str_val = s };
+        }
+        * {
+            return { exists = true, doc_nid = nid, kind = 8, bol_val = false, int_val = 0, flt_val = 0.0, str_val = "" };
+        }
     };
-    if (lkind == "str") {
-        when(core::as_str(doc, fv)) {
-            on(s) {
-                var c: int = core::str_cmp_bytes(s, lval);
-                if (op == "==") { return c == 0; };
-                if (op == "!=") { return c != 0; };
-                if (op == "<") { return c < 0; };
-                if (op == "<=") { return c <= 0; };
-                if (op == ">") { return c > 0; };
-                if (op == ">=") { return c >= 0; };
-                return false;
-            }
-            * { return op == "!="; }
+    return { exists = false, doc_nid = 0 - 1, kind = 0, bol_val = false, int_val = 0, flt_val = 0.0, str_val = "" };
+};
+
+fun resolve_filter_val(doc[bor]: core::Doc, root_id: int, cur_id: int, fv[bor]: FilterVal): EvalVal = {
+    if (fv.kind == FV_REL or fv.kind == FV_ABS) {
+        var[mut] id: int = cur_id;
+        if (fv.kind == FV_ABS) { id = root_id; };
+        var sn: int = .len(fv.steps);
+        var[mut] i: int = 0;
+        while (i < sn) {
+            if (id < 0 or id >= .len(doc.nodes)) {
+                return { exists = false, doc_nid = 0 - 1, kind = 0, bol_val = false, int_val = 0, flt_val = 0.0, str_val = "" };
+            };
+            var k: int = doc.nodes[id].kind;
+            if (fv.steps[i].is_index) {
+                if (k != core::KIND_ARRAY) {
+                    return { exists = false, doc_nid = 0 - 1, kind = 0, bol_val = false, int_val = 0, flt_val = 0.0, str_val = "" };
+                };
+                var an: int = .len(doc.nodes[id].items);
+                var[mut] idx: int = fv.steps[i].index;
+                if (idx < 0) { idx = an + idx; };
+                if (idx < 0 or idx >= an) {
+                    return { exists = false, doc_nid = 0 - 1, kind = 0, bol_val = false, int_val = 0, flt_val = 0.0, str_val = "" };
+                };
+                id = doc.nodes[id].items[idx];
+            } else {
+                if (k != core::KIND_OBJECT) {
+                    return { exists = false, doc_nid = 0 - 1, kind = 0, bol_val = false, int_val = 0, flt_val = 0.0, str_val = "" };
+                };
+                id = core::get_key(doc, id, fv.steps[i].name);
+            };
+            i = i + 1;
         };
+        return eval_val_from_doc(doc, id);
     };
-    if (lkind == "num") {
-        var rhs: flt = .parse_flt(lval, core::canonical_nan());
-        if (.is_nan(rhs)) { return false; };
-        when(core::as_number(doc, fv)) {
-            on(lhs) {
-                if (op == "==") { return lhs == rhs; };
-                if (op == "!=") { return lhs != rhs; };
-                if (op == "<") { return lhs < rhs; };
-                if (op == "<=") { return lhs <= rhs; };
-                if (op == ">") { return lhs > rhs; };
-                if (op == ">=") { return lhs >= rhs; };
-                return false;
-            }
-            * { return op == "!="; }
-        };
+    return {
+        exists = fv.kind != FV_NONE,
+        doc_nid = 0 - 1,
+        kind = fv.kind,
+        bol_val = fv.bol_val,
+        int_val = fv.int_val,
+        flt_val = fv.flt_val,
+        str_val = fv.str_val,
+    };
+};
+
+fun jp_json_eq(doc[bor]: core::Doc, aid: int, bid: int, depth: int): bol = {
+    if (depth >= 1024) { return false; };
+    if (aid < 0 or bid < 0) { return false; };
+    var ka: int = doc.nodes[aid].kind;
+    var kb: int = doc.nodes[bid].kind;
+    if (ka == core::KIND_INT and kb == core::KIND_FLT) {
+        return core::num_cmp_int_flt(doc.nodes[aid].int_val, doc.nodes[bid].flt_val) == 0;
+    };
+    if (ka == core::KIND_FLT and kb == core::KIND_INT) {
+        return core::num_cmp_int_flt(doc.nodes[bid].int_val, doc.nodes[aid].flt_val) == 0;
+    };
+    if (ka != kb) { return false; };
+    when(ka) {
+        case(core::KIND_NULL) { return true; }
+        case(core::KIND_BOOL) { return doc.nodes[aid].bol_val == doc.nodes[bid].bol_val; }
+        case(core::KIND_INT) { return doc.nodes[aid].int_val == doc.nodes[bid].int_val; }
+        case(core::KIND_FLT) { return doc.nodes[aid].flt_val == doc.nodes[bid].flt_val; }
+        case(core::KIND_STR) { return doc.nodes[aid].str_val == doc.nodes[bid].str_val; }
+        case(core::KIND_ARRAY) {
+            var n: int = .len(doc.nodes[aid].items);
+            if (n != .len(doc.nodes[bid].items)) { return false; };
+            var[mut] i: int = 0;
+            while (i < n) {
+                if (not jp_json_eq(doc, doc.nodes[aid].items[i], doc.nodes[bid].items[i], depth + 1)) { return false; };
+                i = i + 1;
+            };
+            return true;
+        }
+        case(core::KIND_OBJECT) {
+            var n: int = .len(doc.nodes[aid].pairs);
+            if (n != .len(doc.nodes[bid].pairs)) { return false; };
+            var[mut] i: int = 0;
+            while (i < n) {
+                var k: str = doc.nodes[aid].pairs[i].key;
+                var bv: int = core::get_key(doc, bid, k);
+                if (bv < 0) { return false; };
+                if (not jp_json_eq(doc, doc.nodes[aid].pairs[i].val, bv, depth + 1)) { return false; };
+                i = i + 1;
+            };
+            return true;
+        }
+        * { return core::doc_eq(doc, aid, doc, bid); }
     };
     return false;
 };
 
-fun collect_descendants(
+fun eval_vals_eq(doc[bor]: core::Doc, a[bor]: EvalVal, b[bor]: EvalVal): bol = {
+    if (not a.exists and not b.exists) { return true; };
+    if (not a.exists or not b.exists) { return false; };
+    if (a.kind == FV_INT and b.kind == FV_INT) { return a.int_val == b.int_val; };
+    if (a.kind == FV_INT and b.kind == FV_FLT) { return core::num_cmp_int_flt(a.int_val, b.flt_val) == 0; };
+    if (a.kind == FV_FLT and b.kind == FV_INT) { return core::num_cmp_int_flt(b.int_val, a.flt_val) == 0; };
+    if (a.kind == FV_FLT and b.kind == FV_FLT) { return a.flt_val == b.flt_val; };
+    if (a.kind != b.kind) { return false; };
+    if (a.kind == FV_NULL) { return true; };
+    if (a.kind == FV_BOOL) { return a.bol_val == b.bol_val; };
+    if (a.kind == FV_STR) { return a.str_val == b.str_val; };
+    if (a.kind == 8 and a.doc_nid >= 0 and b.doc_nid >= 0) {
+        return jp_json_eq(doc, a.doc_nid, b.doc_nid, 0);
+    };
+    return false;
+};
+
+fun eval_vals_lt(a[bor]: EvalVal, b[bor]: EvalVal): bol = {
+    if (not a.exists or not b.exists) { return false; };
+    if (a.kind == FV_INT and b.kind == FV_INT) { return a.int_val < b.int_val; };
+    if (a.kind == FV_INT and b.kind == FV_FLT) { return core::num_cmp_int_flt(a.int_val, b.flt_val) == 0 - 1; };
+    if (a.kind == FV_FLT and b.kind == FV_INT) { return core::num_cmp_int_flt(b.int_val, a.flt_val) == 1; };
+    if (a.kind == FV_FLT and b.kind == FV_FLT) { return a.flt_val < b.flt_val; };
+    if (a.kind == FV_STR and b.kind == FV_STR) { return core::str_cmp_bytes(a.str_val, b.str_val) < 0; };
+    return false;
+};
+
+fun eval_filter_node(
+    doc[bor]: core::Doc,
+    root_id: int,
+    cur_id: int,
+    expr[bor]: FilterExpr,
+    nid: int,
+    depth: int,
+): bol = {
+    if (depth >= 128 or nid < 0 or nid >= .len(expr.nodes)) { return false; };
+    var op: int = expr.nodes[nid].op;
+    if (op == FOP_OR) {
+        if (eval_filter_node(doc, root_id, cur_id, expr, expr.nodes[nid].left, depth + 1)) { return true; };
+        return eval_filter_node(doc, root_id, cur_id, expr, expr.nodes[nid].right, depth + 1);
+    };
+    if (op == FOP_AND) {
+        if (not eval_filter_node(doc, root_id, cur_id, expr, expr.nodes[nid].left, depth + 1)) { return false; };
+        return eval_filter_node(doc, root_id, cur_id, expr, expr.nodes[nid].right, depth + 1);
+    };
+    if (op == FOP_NOT) {
+        return not eval_filter_node(doc, root_id, cur_id, expr, expr.nodes[nid].left, depth + 1);
+    };
+    if (op == FOP_EXISTS) {
+        var lv: EvalVal = resolve_filter_val(doc, root_id, cur_id, [bor]expr.nodes[nid].lhs);
+        return lv.exists;
+    };
+    var lv: EvalVal = resolve_filter_val(doc, root_id, cur_id, [bor]expr.nodes[nid].lhs);
+    var rv: EvalVal = resolve_filter_val(doc, root_id, cur_id, [bor]expr.nodes[nid].rhs);
+    if (op == FOP_EQ) { return eval_vals_eq(doc, [bor]lv, [bor]rv); };
+    if (op == FOP_NE) { return not eval_vals_eq(doc, [bor]lv, [bor]rv); };
+    if (op == FOP_LT) { return eval_vals_lt([bor]lv, [bor]rv); };
+    if (op == FOP_LE) { return eval_vals_lt([bor]lv, [bor]rv) or eval_vals_eq(doc, [bor]lv, [bor]rv); };
+    if (op == FOP_GT) { return eval_vals_lt([bor]rv, [bor]lv); };
+    if (op == FOP_GE) { return eval_vals_lt([bor]rv, [bor]lv) or eval_vals_eq(doc, [bor]lv, [bor]rv); };
+    return false;
+};
+
+fun collect_descendants_depth(
     doc[bor]: core::Doc,
     nid: int,
     ptr: str,
     target_name: str,
+    include_self: bol,
+    depth: int,
 ): vec[QueryMatch] = {
     var[mut] out: vec[QueryMatch] = {};
+    if (depth >= 1024) { return out; };
+    if (include_self) {
+        var sm: QueryMatch = { node_id = nid, pointer = ptr };
+        out.push([mov]sm);
+    };
     var k: int = core::kind_of(doc, nid);
     if (k == core::KIND_OBJECT) {
         var n: int = .len(doc.nodes[nid].pairs);
@@ -406,11 +946,11 @@ fun collect_descendants(
             var pk: str = doc.nodes[nid].pairs[i].key;
             var pv: int = doc.nodes[nid].pairs[i].val;
             var cptr: str = ptr + "/" + pointer_escape(pk);
-            if (.len(target_name) == 0 or pk == target_name) {
+            if (not include_self and (.len(target_name) == 0 or pk == target_name)) {
                 var m: QueryMatch = { node_id = pv, pointer = cptr };
                 out.push([mov]m);
             };
-            var sub: vec[QueryMatch] = collect_descendants(doc, pv, cptr, target_name);
+            var sub: vec[QueryMatch] = collect_descendants_depth(doc, pv, cptr, target_name, include_self, depth + 1);
             var sn: int = .len(sub);
             var[mut] si: int = 0;
             while (si < sn) { out.push(sub[si]); si = si + 1; };
@@ -422,11 +962,11 @@ fun collect_descendants(
         while (i < n) {
             var cv: int = doc.nodes[nid].items[i];
             var cptr: str = ptr + "/" + std::fmt::int_to_str(i);
-            if (.len(target_name) == 0) {
+            if (not include_self and .len(target_name) == 0) {
                 var m: QueryMatch = { node_id = cv, pointer = cptr };
                 out.push([mov]m);
             };
-            var sub: vec[QueryMatch] = collect_descendants(doc, cv, cptr, target_name);
+            var sub: vec[QueryMatch] = collect_descendants_depth(doc, cv, cptr, target_name, include_self, depth + 1);
             var sn: int = .len(sub);
             var[mut] si: int = 0;
             while (si < sn) { out.push(sub[si]); si = si + 1; };
@@ -441,7 +981,7 @@ fun norm_slice_bound(v: int, n: int): int = {
     return n + v;
 };
 
-fun apply_segment(doc[bor]: core::Doc, cur[bor]: vec[QueryMatch], seg[bor]: PathSeg): vec[QueryMatch] = {
+fun apply_segment(doc[bor]: core::Doc, root_id: int, cur[bor]: vec[QueryMatch], seg[bor]: PathSeg): vec[QueryMatch] = {
     var[mut] next: vec[QueryMatch] = {};
     var cn: int = .len(cur);
     var[mut] ci: int = 0;
@@ -524,7 +1064,13 @@ fun apply_segment(doc[bor]: core::Doc, cur[bor]: vec[QueryMatch], seg[bor]: Path
                 };
             }
             is(PathSeg::Descendant(name)) {
-                var sub: vec[QueryMatch] = collect_descendants(doc, nid, ptr, name);
+                var sub: vec[QueryMatch] = collect_descendants_depth(doc, nid, ptr, name, false, 0);
+                var sn: int = .len(sub);
+                var[mut] si: int = 0;
+                while (si < sn) { next.push(sub[si]); si = si + 1; };
+            }
+            is(PathSeg::DescendantAll) {
+                var sub: vec[QueryMatch] = collect_descendants_depth(doc, nid, ptr, "", true, 0);
                 var sn: int = .len(sub);
                 var[mut] si: int = 0;
                 while (si < sn) { next.push(sub[si]); si = si + 1; };
@@ -559,13 +1105,13 @@ fun apply_segment(doc[bor]: core::Doc, cur[bor]: vec[QueryMatch], seg[bor]: Path
                     };
                 };
             }
-            is(PathSeg::FilterEq(fspec)) {
+            is(PathSeg::Filter(fexpr)) {
                 if (k == core::KIND_ARRAY) {
                     var an: int = .len(doc.nodes[nid].items);
                     var[mut] i: int = 0;
                     while (i < an) {
                         var cv: int = doc.nodes[nid].items[i];
-                        if (match_filter_node(doc, cv, [bor]fspec)) {
+                        if (eval_filter_node(doc, root_id, cv, [bor]fexpr, fexpr.root, 0)) {
                             var m: QueryMatch = { node_id = cv, pointer = ptr + "/" + std::fmt::int_to_str(i) };
                             next.push([mov]m);
                         };
@@ -576,7 +1122,7 @@ fun apply_segment(doc[bor]: core::Doc, cur[bor]: vec[QueryMatch], seg[bor]: Path
                     var[mut] i: int = 0;
                     while (i < pn) {
                         var cv: int = doc.nodes[nid].pairs[i].val;
-                        if (match_filter_node(doc, cv, [bor]fspec)) {
+                        if (eval_filter_node(doc, root_id, cv, [bor]fexpr, fexpr.root, 0)) {
                             var m: QueryMatch = { node_id = cv, pointer = ptr + "/" + pointer_escape(doc.nodes[nid].pairs[i].key) };
                             next.push([mov]m);
                         };
@@ -599,7 +1145,7 @@ fun[exp] path_query_matches(doc[bor]: core::Doc, root: int, path[bor]: JsonPath)
     var sn: int = .len(path.segments);
     var[mut] i: int = 0;
     while (i < sn) {
-        cur = apply_segment(doc, [bor]cur, [bor]path.segments[i]);
+        cur = apply_segment(doc, root, [bor]cur, [bor]path.segments[i]);
         i = i + 1;
     };
     return cur;

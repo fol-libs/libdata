@@ -141,10 +141,121 @@ fun is_proper_prefix_tokens(prefix[bor]: vec[str], target[bor]: vec[str]): bol =
     return true;
 };
 
-// Apply RFC 6902 patch atomically on a cloned document (zero side effects on error).
-pro[exp] apply_patch(target[bor]: core::Doc, ops[bor]: vec[PatchOp]): core::Doc / core::DataError = {
+fun json_obj_key_count(doc[bor]: core::Doc, id: int, key: str): int = {
+    var n: int = .len(doc.nodes[id].pairs);
+    var[mut] c: int = 0;
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (doc.nodes[id].pairs[i].key == key) { c = c + 1; };
+        i = i + 1;
+    };
+    return c;
+};
+
+fun json_obj_key_nth(doc[bor]: core::Doc, id: int, key: str, nth: int): int = {
+    var n: int = .len(doc.nodes[id].pairs);
+    var[mut] seen: int = 0;
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (doc.nodes[id].pairs[i].key == key) {
+            if (seen == nth) { return doc.nodes[id].pairs[i].val; };
+            seen = seen + 1;
+        };
+        i = i + 1;
+    };
+    return core::none_id();
+};
+
+// RFC 6902 §4.6 JSON value equality (mathematical numeric equality across int/flt).
+fun json_doc_eq_depth(a[bor]: core::Doc, aid: int, b[bor]: core::Doc, bid: int, depth: int): bol = {
+    if (depth >= 1024) { return false; };
+    if (aid < 0 or aid >= .len(a.nodes) or bid < 0 or bid >= .len(b.nodes)) { return false; };
+    var ka: int = a.nodes[aid].kind;
+    var kb: int = b.nodes[bid].kind;
+    if (ka == core::KIND_INT and kb == core::KIND_FLT) {
+        return core::num_cmp_int_flt(a.nodes[aid].int_val, b.nodes[bid].flt_val) == 0;
+    };
+    if (ka == core::KIND_FLT and kb == core::KIND_INT) {
+        return core::num_cmp_int_flt(b.nodes[bid].int_val, a.nodes[aid].flt_val) == 0;
+    };
+    if (ka != kb) { return false; };
+    when(ka) {
+        case(core::KIND_NULL) { return true; }
+        case(core::KIND_BOOL) { return a.nodes[aid].bol_val == b.nodes[bid].bol_val; }
+        case(core::KIND_INT) { return a.nodes[aid].int_val == b.nodes[bid].int_val; }
+        case(core::KIND_FLT) { return a.nodes[aid].flt_val == b.nodes[bid].flt_val; }
+        case(core::KIND_STR) {
+            if (a.nodes[aid].is_raw_bytes != b.nodes[bid].is_raw_bytes) { return false; };
+            if (a.nodes[aid].is_raw_bytes) {
+                return core::bytes_eq([bor]a.nodes[aid].raw_bytes, [bor]b.nodes[bid].raw_bytes);
+            };
+            return a.nodes[aid].str_val == b.nodes[bid].str_val;
+        }
+        case(core::KIND_DATETIME) {
+            return core::datetime_eq([bor]a.nodes[aid].dt_val, [bor]b.nodes[bid].dt_val);
+        }
+        case(core::KIND_ARRAY) {
+            var n: int = .len(a.nodes[aid].items);
+            if (n != .len(b.nodes[bid].items)) { return false; };
+            var[mut] i: int = 0;
+            while (i < n) {
+                if (not json_doc_eq_depth(a, a.nodes[aid].items[i], b, b.nodes[bid].items[i], depth + 1)) {
+                    return false;
+                };
+                i = i + 1;
+            };
+            return true;
+        }
+        case(core::KIND_OBJECT) {
+            var n: int = .len(a.nodes[aid].pairs);
+            if (n != .len(b.nodes[bid].pairs)) { return false; };
+            var[mut] i: int = 0;
+            while (i < n) {
+                var k: str = a.nodes[aid].pairs[i].key;
+                var cnt: int = json_obj_key_count(a, aid, k);
+                if (cnt != json_obj_key_count(b, bid, k)) { return false; };
+                var[mut] occ: int = 0;
+                var[mut] j: int = 0;
+                while (j < i) {
+                    if (a.nodes[aid].pairs[j].key == k) { occ = occ + 1; };
+                    j = j + 1;
+                };
+                var bv: int = json_obj_key_nth(b, bid, k, occ);
+                if (bv < 0) { return false; };
+                if (not json_doc_eq_depth(a, a.nodes[aid].pairs[i].val, b, bv, depth + 1)) {
+                    return false;
+                };
+                i = i + 1;
+            };
+            return true;
+        }
+        * { return false; }
+    };
+    return false;
+};
+
+fun json_doc_eq(a[bor]: core::Doc, aid: int, b[bor]: core::Doc, bid: int): bol = {
+    return json_doc_eq_depth(a, aid, b, bid, 0);
+};
+
+// Apply RFC 6902 patch atomically with bounded resource limits (zero side effects on error).
+pro[exp] apply_patch_with_limits(
+    target[bor]: core::Doc,
+    ops[bor]: vec[PatchOp],
+    limits[bor]: core::Limits,
+): core::Doc / core::DataError = {
+    var[mut] budget: core::Budget = core::budget_new(limits, 0);
     var[mut] work: core::Doc = core::doc_new();
-    work.root = core::clone_subtree([mut, bor]work, target, target.root);
+    work.root = core::clone_subtree_budgeted(
+        [mut, bor]work,
+        target,
+        target.root,
+        0,
+        false,
+        [mut, bor]budget,
+        core::span_empty(),
+        "",
+    ) || report;
 
     var n: int = .len(ops);
     var[mut] i: int = 0;
@@ -153,7 +264,16 @@ pro[exp] apply_patch(target[bor]: core::Doc, ops[bor]: vec[PatchOp]): core::Doc 
         var from: str = ops[i].from;
         when(ops[i].op) {
             is(PatchOpKind::Add) {
-                var vid: int = core::clone_subtree([mut, bor]work, [bor]ops[i].val_doc, ops[i].val_doc.root);
+                var vid: int = core::clone_subtree_budgeted(
+                    [mut, bor]work,
+                    [bor]ops[i].val_doc,
+                    ops[i].val_doc.root,
+                    0,
+                    false,
+                    [mut, bor]budget,
+                    core::span_empty(),
+                    path,
+                ) || report;
                 work.root = query::pointer_insert_at([mut, bor]work, work.root, path, vid) || report;
             }
             is(PatchOpKind::Remove) {
@@ -161,7 +281,16 @@ pro[exp] apply_patch(target[bor]: core::Doc, ops[bor]: vec[PatchOp]): core::Doc 
             }
             is(PatchOpKind::Replace) {
                 var _exists: int = query::pointer_get([bor]work, work.root, path) || report;
-                var vid: int = core::clone_subtree([mut, bor]work, [bor]ops[i].val_doc, ops[i].val_doc.root);
+                var vid: int = core::clone_subtree_budgeted(
+                    [mut, bor]work,
+                    [bor]ops[i].val_doc,
+                    ops[i].val_doc.root,
+                    0,
+                    false,
+                    [mut, bor]budget,
+                    core::span_empty(),
+                    path,
+                ) || report;
                 work.root = query::pointer_set([mut, bor]work, work.root, path, vid) || report;
             }
             is(PatchOpKind::Move) {
@@ -180,14 +309,23 @@ pro[exp] apply_patch(target[bor]: core::Doc, ops[bor]: vec[PatchOp]): core::Doc 
             is(PatchOpKind::Copy) {
                 var src_id: int = query::pointer_get([bor]work, work.root, from) || report;
                 var snap: core::Doc = work;
-                var cloned_id: int = core::clone_subtree([mut, bor]work, [bor]snap, src_id);
+                var cloned_id: int = core::clone_subtree_budgeted(
+                    [mut, bor]work,
+                    [bor]snap,
+                    src_id,
+                    0,
+                    false,
+                    [mut, bor]budget,
+                    core::span_empty(),
+                    path,
+                ) || report;
                 work.root = query::pointer_insert_at([mut, bor]work, work.root, path, cloned_id) || report;
             }
             is(PatchOpKind::Test) {
                 var got_id: int = query::pointer_get([bor]work, work.root, path) || on(_e) {
                     report core::make_error(core::ErrorKind::PatchTestFailed, core::span_empty(), path, "JSON Patch test path does not exist");
                 };
-                if (not core::doc_eq([bor]work, got_id, [bor]ops[i].val_doc, ops[i].val_doc.root)) {
+                if (not json_doc_eq([bor]work, got_id, [bor]ops[i].val_doc, ops[i].val_doc.root)) {
                     report core::make_error(core::ErrorKind::PatchTestFailed, core::span_empty(), path, "JSON Patch test value mismatch");
                 };
             }
@@ -196,4 +334,11 @@ pro[exp] apply_patch(target[bor]: core::Doc, ops[bor]: vec[PatchOp]): core::Doc 
         i = i + 1;
     };
     return work;
+};
+
+// Apply RFC 6902 patch atomically using default limits.
+pro[exp] apply_patch(target[bor]: core::Doc, ops[bor]: vec[PatchOp]): core::Doc / core::DataError = {
+    var lim: core::Limits = core::limits_default();
+    var res: core::Doc = apply_patch_with_limits(target, ops, [bor]lim) || report;
+    return res;
 };

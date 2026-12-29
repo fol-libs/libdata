@@ -44,6 +44,36 @@ fun file_ext_lower(filename: str): str = {
     return "";
 };
 
+fun is_json_lit_after_bracket(b[bor]: vec[u8], pos: int, lit: str): bol = {
+    var lb: vec[u8] = .str_bytes(lit);
+    var ln: int = .len(lb);
+    var n: int = .len(b);
+    if (pos + ln > n) { return false; };
+    var[mut] i: int = 0;
+    while (i < ln) {
+        if (b[pos + i] != lb[i]) { return false; };
+        i = i + 1;
+    };
+    if (pos + ln == n) { return true; };
+    var after: int = core::u8_to_int(b[pos + ln]);
+    return after == 44 or after == 93 or after == 32 or after == 9 or after == 10 or after == 13;
+};
+
+fun is_bare_key_prefix(line: str, eq_pos: int): bol = {
+    var prefix: str = std::strn::trim(std::strn::sub(line, 0, eq_pos));
+    var b: vec[u8] = .str_bytes(prefix);
+    var n: int = .len(b);
+    if (n == 0) { return false; };
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        var ok: bol = (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45 or c == 46;
+        if (not ok) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
 // Detect structured data format from filename extension with content-sniffing fallback.
 fun[exp] detect_format(filename: str, sample: str): opt[core::Format] = {
     var ext: str = file_ext_lower(filename);
@@ -82,15 +112,26 @@ fun[exp] detect_format(filename: str, sample: str): opt[core::Format] = {
             if (nx == 93 or nx == 34 or nx == 123 or nx == 45 or (nx >= 48 and nx <= 57)) {
                 return core::Format::Json;
             };
+            if (is_json_lit_after_bracket([bor]b, j, "true") or
+                is_json_lit_after_bracket([bor]b, j, "false") or
+                is_json_lit_after_bracket([bor]b, j, "null")) {
+                return core::Format::Json;
+            };
             if (nx == 91) {
-                // Could be [[aot]] in TOML or nested JSON array [[]].
+                // Distinguish [[aot]] in TOML from nested JSON arrays like [[1]] or [[]].
                 var[mut] k: int = j + 1;
                 while (k < n and core::u8_to_int(b[k]) != 10 and core::u8_to_int(b[k]) != 13) {
                     if (core::u8_to_int(b[k]) == 93 and k + 1 < n and core::u8_to_int(b[k + 1]) == 93) {
-                        var inner: str = .str_from_bytes(core::bytes_slice([bor]b, j + 1, k));
-                        if (std::strn::find(inner, ",") < 0 and std::strn::find(inner, "\"") < 0) {
-                            return core::Format::Toml;
+                        var inner: str = std::strn::trim(.str_from_bytes(core::bytes_slice([bor]b, j + 1, k)));
+                        if (.len(inner) == 0 or std::strn::find(inner, ",") >= 0 or std::strn::find(inner, "\"") >= 0) {
+                            return core::Format::Json;
                         };
+                        var ib0: int = std::strn::byte_at(inner, 0);
+                        if (ib0 == 91 or ib0 == 123 or ib0 == 45 or (ib0 >= 48 and ib0 <= 57) or
+                            inner == "true" or inner == "false" or inner == "null") {
+                            return core::Format::Json;
+                        };
+                        return core::Format::Toml;
                     };
                     k = k + 1;
                 };
@@ -100,13 +141,15 @@ fun[exp] detect_format(filename: str, sample: str): opt[core::Format] = {
         return core::Format::Toml;
     };
 
-    // Inspect first line for key = val (TOML/INI) or key: val (YAML).
+    // Inspect first line for key = val / key=val (TOML/INI) or key: val (YAML).
     var[mut] le: int = i;
     while (le < n and core::u8_to_int(b[le]) != 10 and core::u8_to_int(b[le]) != 13) {
         le = le + 1;
     };
     var first_line: str = .str_from_bytes(core::bytes_slice([bor]b, i, le));
     if (std::strn::find(first_line, " = ") >= 0) { return core::Format::Toml; };
+    var eq_pos: int = std::strn::find(first_line, "=");
+    if (eq_pos > 0 and is_bare_key_prefix(first_line, eq_pos)) { return core::Format::Toml; };
     if (std::strn::find(first_line, ": ") >= 0) { return core::Format::Yaml; };
     return nil;
 };

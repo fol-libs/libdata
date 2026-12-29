@@ -19,8 +19,10 @@ fun diff_nodes(
     b[bor]: core::Doc,
     bid: int,
     ptr: str,
+    depth: int,
 ): vec[DiffEntry] = {
     var[mut] out: vec[DiffEntry] = {};
+    if (depth >= 1024) { return out; };
     if (core::doc_eq(a, aid, b, bid)) { return out; };
     var ka: int = core::kind_of(a, aid);
     var kb: int = core::kind_of(b, bid);
@@ -37,7 +39,7 @@ fun diff_nodes(
                 var e: DiffEntry = { kind = DiffKind::Removed, pointer = cptr, old_id = av, new_id = core::none_id() };
                 out.push([mov]e);
             } else {
-                var sub: vec[DiffEntry] = diff_nodes(a, av, b, bv, cptr);
+                var sub: vec[DiffEntry] = diff_nodes(a, av, b, bv, cptr, depth + 1);
                 var sn: int = .len(sub);
                 var[mut] si: int = 0;
                 while (si < sn) { out.push(sub[si]); si = si + 1; };
@@ -65,7 +67,7 @@ fun diff_nodes(
         var[mut] i: int = 0;
         while (i < common) {
             var cptr: str = ptr + "/" + std::fmt::int_to_str(i);
-            var sub: vec[DiffEntry] = diff_nodes(a, a.nodes[aid].items[i], b, b.nodes[bid].items[i], cptr);
+            var sub: vec[DiffEntry] = diff_nodes(a, a.nodes[aid].items[i], b, b.nodes[bid].items[i], cptr, depth + 1);
             var sn: int = .len(sub);
             var[mut] si: int = 0;
             while (si < sn) { out.push(sub[si]); si = si + 1; };
@@ -100,7 +102,7 @@ fun diff_nodes(
 };
 
 fun[exp] diff(a[bor]: core::Doc, b[bor]: core::Doc): vec[DiffEntry] = {
-    return diff_nodes(a, a.root, b, b.root, "");
+    return diff_nodes(a, a.root, b, b.root, "", 0);
 };
 
 pro[exp] diff_to_patch(a[bor]: core::Doc, b[bor]: core::Doc): vec[PatchOp] = {

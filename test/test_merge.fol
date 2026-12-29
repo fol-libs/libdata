@@ -81,13 +81,29 @@ pro test_rfc6902_vectors_and_atomicity(): int = {
     bad = bad + expect_merge("rfc6902: move into own child rejected", check_rfc6902_err("{\"a\":{\"b\":1}}", "[{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/a/c\"}]", "invalid_pointer"));
     bad = bad + expect_merge("rfc6902: atomic rollback on failed test after add", check_rfc6902_err("{\"a\":1}", "[{\"op\":\"add\",\"path\":\"/b\",\"value\":2},{\"op\":\"test\",\"path\":\"/a\",\"value\":99}]", "patch_test_failed"));
 
-    // patch_to_doc -> patch_from_doc roundtrip.
-    var pdoc: libdata::core::Doc = libdata::json::parse("[{\"op\":\"add\",\"path\":\"/x\",\"value\":1},{\"op\":\"remove\",\"path\":\"/y\"}]") || on(_e) { return bad + 1; };
-    var ops: vec[libdata::merge::PatchOp] = libdata::merge::patch_from_doc([bor]pdoc, pdoc.root) || on(_e) { return bad + 1; };
-    var pdoc2: libdata::core::Doc = libdata::merge::patch_to_doc([bor]ops);
-    bad = bad + expect_merge("rfc6902: patch_to_doc roundtrip", libdata::core::doc_eq([bor]pdoc, pdoc.root, [bor]pdoc2, pdoc2.root));
+    // RFC 6902 §4.6 numeric equality: 1 == 1.0, -0.0 == 0, 2^53+1 != 2^53.0, "1" != 1.
+    bad = bad + expect_merge("rfc6902 §4.6: test 1 == 1.0 passes", check_rfc6902_ok("{\"n\":1}", "[{\"op\":\"test\",\"path\":\"/n\",\"value\":1.0}]", "{\"n\":1}"));
+    bad = bad + expect_merge("rfc6902 §4.6: test -0.0 == 0 passes", check_rfc6902_ok("{\"n\":-0.0}", "[{\"op\":\"test\",\"path\":\"/n\",\"value\":0}]", "{\"n\":-0.0}"));
+    bad = bad + expect_merge("rfc6902 §4.6: test 2^53+1 != 2^53.0 fails", check_rfc6902_err("{\"n\":9007199254740993}", "[{\"op\":\"test\",\"path\":\"/n\",\"value\":9007199254740992.0}]", "patch_test_failed"));
+    bad = bad + expect_merge("rfc6902 §4.6: test '1' != 1 fails", check_rfc6902_err("{\"n\":\"1\"}", "[{\"op\":\"test\",\"path\":\"/n\",\"value\":1}]", "patch_test_failed"));
 
-    return bad;
+    // merge_patch_with_limits enforces Limits.
+    var mt: libdata::core::Doc = libdata::json::parse("{\"a\":{\"b\":{\"c\":1}}}") || on(_e) { return bad + 1; };
+    var mp: libdata::core::Doc = libdata::json::parse("{\"a\":{\"b\":{\"d\":2}}}") || on(_e) { return bad + 1; };
+    var[mut] mlim: libdata::core::Limits = libdata::core::limits_default();
+    mlim.max_depth = 2;
+    var[mut] mdepth_hit: bol = false;
+    var _mr: libdata::core::Doc = libdata::merge::merge_patch_with_limits([bor]mt, mt.root, [bor]mp, mp.root, [bor]mlim) || on(e) {
+        mdepth_hit = libdata::core::error_kind_name(e.kind) == "limit_depth";
+        bad = bad + expect_merge("rfc7396: merge_patch_with_limits enforces max_depth", mdepth_hit);
+        // patch_to_doc -> patch_from_doc roundtrip.
+        var pdoc: libdata::core::Doc = libdata::json::parse("[{\"op\":\"add\",\"path\":\"/x\",\"value\":1},{\"op\":\"remove\",\"path\":\"/y\"}]") || on(_e2) { return bad + 1; };
+        var ops: vec[libdata::merge::PatchOp] = libdata::merge::patch_from_doc([bor]pdoc, pdoc.root) || on(_e3) { return bad + 1; };
+        var pdoc2: libdata::core::Doc = libdata::merge::patch_to_doc([bor]ops);
+        bad = bad + expect_merge("rfc6902: patch_to_doc roundtrip", libdata::core::doc_eq([bor]pdoc, pdoc.root, [bor]pdoc2, pdoc2.root));
+        return bad;
+    };
+    return bad + 1;
 };
 
 pro test_deep_merge_and_diff(): int = {

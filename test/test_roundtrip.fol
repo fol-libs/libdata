@@ -146,6 +146,14 @@ pro test_root_facade_and_convert(): int = {
     when(libdata::detect_format("stdin", "  {\"a\": 1}")) { on(f) { when(f) { is(libdata::core::Format::Json) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
     when(libdata::detect_format("stdin", "---\na: 1\n")) { on(f) { when(f) { is(libdata::core::Format::Yaml) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
     when(libdata::detect_format("stdin", "[node]\nname = \"x\"\n")) { on(f) { when(f) { is(libdata::core::Format::Toml) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("stdin", "[true]")) { on(f) { when(f) { is(libdata::core::Format::Json) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("stdin", "[false]")) { on(f) { when(f) { is(libdata::core::Format::Json) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("stdin", "[null]")) { on(f) { when(f) { is(libdata::core::Format::Json) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("stdin", "[1, 2]")) { on(f) { when(f) { is(libdata::core::Format::Json) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("stdin", "[[1]]")) { on(f) { when(f) { is(libdata::core::Format::Json) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("stdin", "[[peers]]\nid = 1\n")) { on(f) { when(f) { is(libdata::core::Format::Toml) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("stdin", "[section]\nk=v\n")) { on(f) { when(f) { is(libdata::core::Format::Toml) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("stdin", "name=\"api\"\n")) { on(f) { when(f) { is(libdata::core::Format::Toml) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
     bad = bad + expect_rt("facade: detect_format extensions + content sniffing", ext_ok);
 
     // Cross-format convert chain: TOML -> JSON -> YAML -> TOML.

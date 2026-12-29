@@ -148,9 +148,68 @@ pro test_rfc9535_jsonpath(): int = {
     return bad;
 };
 
+pro jp_rejects_invalid(expr: str): bol = {
+    var _p: libdata::query::JsonPath = libdata::query::path_compile(expr) || on(e) {
+        return libdata::core::error_kind_name(e.kind) == "invalid_path";
+    };
+    return false;
+};
+
+pro test_rfc9535_m11_filters_descendants_and_escapes(): int = {
+    var[mut] bad: int = 0;
+
+    var store_json: str =
+    "{\"limit\":15,\"store\":{\"book\":[" +
+    "{\"category\":\"reference\",\"author\":\"Nigel Rees\",\"price\":8.95,\"meta\":{\"in_stock\":true,\"rank\":1}}," +
+    "{\"category\":\"fiction\",\"author\":\"Evelyn Waugh\",\"price\":12.99,\"meta\":{\"in_stock\":false,\"rank\":2}}," +
+    "{\"category\":\"fiction\",\"author\":\"Herman Melville\",\"isbn\":\"0-553-21311-3\",\"price\":8.99,\"meta\":{\"in_stock\":true,\"rank\":3}}," +
+    "{\"category\":\"fiction\",\"author\":\"J. R. R. Tolkien\",\"isbn\":\"0-395-19395-8\",\"price\":22.99,\"meta\":{\"in_stock\":true,\"rank\":4}}" +
+    "],\"bicycle\":{\"color\":\"red\",\"price\":399}},\"nums\":[1,2,3,1.0]}";
+    var doc: libdata::core::Doc = libdata::json::parse(store_json) || on(_e) { return bad + 1; };
+
+    // Name union, index union, $..*, and bracketed descendants $..[0], $..[0:2], $..[?@.price < 10].
+    var nu: vec[int] = libdata::query::query([bor]doc, doc.root, "$.store['book','bicycle']") || on(_e) { return bad + 1; };
+    var iu: vec[int] = libdata::query::query([bor]doc, doc.root, "$.store.book[0,2].author") || on(_e) { return bad + 1; };
+    var dall: vec[int] = libdata::query::query([bor]doc, doc.root, "$.nums..*") || on(_e) { return bad + 1; };
+    var d0: vec[int] = libdata::query::query([bor]doc, doc.root, "$..[0]") || on(_e) { return bad + 1; };
+    var dsl: vec[int] = libdata::query::query([bor]doc, doc.root, "$..[0:2]") || on(_e) { return bad + 1; };
+    var dfilt: vec[int] = libdata::query::query([bor]doc, doc.root, "$..[?@.price < 10]") || on(_e) { return bad + 1; };
+    bad = bad + expect_query("jsonpath M11: name union ['book','bicycle'] & index union [0,2]", .len(nu) == 2 and .len(iu) == 2);
+    bad = bad + expect_query("jsonpath M11: $..*, $..[0], $..[0:2], $..[?@.price < 10]", .len(dall) == 4 and .len(d0) == 2 and .len(dsl) == 4 and .len(dfilt) == 2);
+
+    // Compound filters: &&, ||, !, parentheses, nested @.a.b, @['a']['b'], scalar @ == 2, 1 == 1.0, root $.limit.
+    var f_and: vec[int] = libdata::query::query([bor]doc, doc.root, "$.store.book[?@.category == 'fiction' && @.price < 15]") || on(_e) { return bad + 1; };
+    var f_or_not: vec[int] = libdata::query::query([bor]doc, doc.root, "$.store.book[?(!@.isbn && @.price < 10) || @.price > 20]") || on(_e) { return bad + 1; };
+    var f_nested: vec[int] = libdata::query::query([bor]doc, doc.root, "$.store.book[?@.meta.in_stock == true && @['meta']['rank'] >= 3]") || on(_e) { return bad + 1; };
+    var f_root: vec[int] = libdata::query::query([bor]doc, doc.root, "$.store.book[?@.price < $.limit]") || on(_e) { return bad + 1; };
+    var f_scl: vec[int] = libdata::query::query([bor]doc, doc.root, "$.nums[?@ == 2]") || on(_e) { return bad + 1; };
+    var f_numeq: vec[int] = libdata::query::query([bor]doc, doc.root, "$.nums[?@ == 1.0]") || on(_e) { return bad + 1; };
+    bad = bad + expect_query("jsonpath M11: compound &&, ||, !, (...)", .len(f_and) == 2 and .len(f_or_not) == 2);
+    bad = bad + expect_query("jsonpath M11: nested @.a.b / @['a']['b'] + root $.limit", .len(f_nested) == 2 and .len(f_root) == 3);
+    bad = bad + expect_query("jsonpath M11: scalar @ == 2 and numeric equality 1 == 1.0", .len(f_scl) == 1 and .len(f_numeq) == 2);
+
+    // Quoted string escapes \u0041, \uD83D\uDE00, \b, \f.
+    var edoc: libdata::core::Doc = libdata::json::parse("{\"A\":1,\"\\uD83D\\uDE00\":2,\"\\b\\f\":3}") || on(_e) { return bad + 1; };
+    var eq_a: vec[int] = libdata::query::query([bor]edoc, edoc.root, "$['\\u0041']") || on(_e) { return bad + 1; };
+    var eq_em: vec[int] = libdata::query::query([bor]edoc, edoc.root, "$['\\uD83D\\uDE00']") || on(_e) { return bad + 1; };
+    var eq_bf: vec[int] = libdata::query::query([bor]edoc, edoc.root, "$[\"\\b\\f\"]") || on(_e) { return bad + 1; };
+    bad = bad + expect_query("jsonpath M11: quoted escapes \\u0041, surrogate pair, \\b, \\f", .len(eq_a) == 1 and .len(eq_em) == 1 and .len(eq_bf) == 1);
+
+    // Negative compile-time syntax rejections -> InvalidPath.
+    bad = bad + expect_query("jsonpath M11 invalid: [?@.a == 1 extra]", jp_rejects_invalid("$[?@.a == 1 extra]"));
+    bad = bad + expect_query("jsonpath M11 invalid: [*foo]", jp_rejects_invalid("$[*foo]"));
+    bad = bad + expect_query("jsonpath M11 invalid: [?@.price == 12abc]", jp_rejects_invalid("$[?@.price == 12abc]"));
+    bad = bad + expect_query("jsonpath M11 invalid: $['a',]", jp_rejects_invalid("$['a',]"));
+    bad = bad + expect_query("jsonpath M11 invalid: $[0,]", jp_rejects_invalid("$[0,]"));
+    bad = bad + expect_query("jsonpath M11 invalid: unpaired surrogate $['\\uD800']", jp_rejects_invalid("$['\\uD800']"));
+
+    return bad;
+};
+
 pro test_query_all(): int = {
     var[mut] bad: int = 0;
     bad = bad + test_rfc6901_pointer();
     bad = bad + test_rfc9535_jsonpath();
+    bad = bad + test_rfc9535_m11_filters_descendants_and_escapes();
     return bad;
 };

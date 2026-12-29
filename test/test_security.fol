@@ -189,10 +189,36 @@ pro test_security_unicode_utf8_and_cr(): int = {
     return bad;
 };
 
+pro test_security_patch_copy_bomb(): int = {
+    var[mut] bad: int = 0;
+    // 25 chained RFC 6902 copy ops doubling array size to 2^25 nodes -> LimitNodes or LimitBytes.
+    var target: libdata::core::Doc = libdata::json::parse("{\"a\":[1]}") || on(_e) { return bad + 1; };
+    var[mut] ops: vec[libdata::merge::PatchOp] = {};
+    var[mut] i: int = 0;
+    while (i < 25) {
+        var op: libdata::merge::PatchOp = {
+            op = libdata::merge::PatchOpKind::Copy,
+            path = "/a/-",
+            from = "/a",
+            val_doc = libdata::core::doc_new(),
+        };
+        ops.push([mov]op);
+        i = i + 1;
+    };
+    var[mut] bomb_hit: bol = false;
+    var _res: libdata::core::Doc = libdata::merge::apply_patch([bor]target, [bor]ops) || on(e) {
+        var kname: str = libdata::core::error_kind_name(e.kind);
+        bomb_hit = kname == "limit_nodes" or kname == "limit_bytes";
+        return bad + expect_sec("sec: RFC 6902 25-step copy bomb -> LimitNodes/LimitBytes", bomb_hit);
+    };
+    return bad + 1;
+};
+
 pro test_security_all(): int = {
     var[mut] bad: int = 0;
     bad = bad + test_security_yaml_bombs_and_cycles();
     bad = bad + test_security_deep_nesting_and_limits();
     bad = bad + test_security_unicode_utf8_and_cr();
+    bad = bad + test_security_patch_copy_bomb();
     return bad;
 };
