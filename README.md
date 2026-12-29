@@ -1,8 +1,24 @@
 # libdata
 
-Pure-FOL structured data codecs (JSON, JSON5/JSONC, TOML, YAML, INI, CSV/TSV) with span-preserving parsing, query, merge, and canonical formatting. Zero external dependencies beyond FOL's bundled `std`.
+Pure-FOL (`fol 0.8.x`, `fol_model = "memo"`, zero external dependencies beyond bundled `std`) structured text data library providing a single arena-backed, span-preserving DOM, streaming pull readers, canonical formatters, query engines, and structural patch/merge/diff primitives across **JSON (RFC 8259)**, **JSONC / JSON5**, **TOML 1.0**, **YAML 1.2.2 Core Schema**, **INI**, and **CSV / TSV (RFC 4180)**.
 
-## Usage
+## Modules
+
+`libdata` uses a strict acyclic module DAG with zero `ali[exp]` nominal wrappers — every submodule operates directly on `libdata::core::Doc`, `Span`, `DateTime`, `Limits`, and `DataError`.
+
+| Module | Scope |
+|---|---|
+| `libdata::core` | Arena `Doc`/`Node`/`Pair`, `Span` & per-key `key_span`, RFC 3339 `DateTime`, `Limits`/`Budget`, typed accessors, IEEE-754 shortest & RFC 8785 JCS float formatting, canonical binary codec, and 5 statically verified `thm` proofs. |
+| `libdata::json` | Strict RFC 8259, JSONC, JSON5, compact/pretty/HTML-safe/RFC 8785 JCS writers, and O(1)-memory streaming `JsonReader` (`next_event`, `skip_value`). |
+| `libdata::toml` | Full TOML v1.0.0 parser (two-phase immutability arena, all 4 string forms, `0x`/`0o`/`0b` ints, all 4 RFC 3339 `DateTime` kinds, key/value spans) and section/inline emitter. |
+| `libdata::yaml` | YAML 1.2.2 Core Schema parser & multi-document streams (`---`/`...`), `|`/`>` block scalars with chomping & explicit indent, bounded `&anchor`/`*alias` expansion with cycle & billion-laughs guards, and safe emitter. |
+| `libdata::ini` | Sectioned & nested `[a.b]` INI parser/emitter with `;`/`#` comments, `=`/`:` delimiters, quoted values, line continuations, optional typed scalars, and all 4 `DupKeyPolicy` modes. |
+| `libdata::csv` | Character-level RFC 4180 streaming `CsvReader`, `CsvTable`, DOM `parse_doc`/`format_doc`, multiline quoted fields, ragged-row policy, and CSV/TSV minimal-quoting writers. |
+| `libdata::query` | RFC 6901 JSON Pointer (`pointer_get`/`set`/`remove`/`exists`/`escape`/`unescape`) and RFC 9535 simplified JSONPath (`path_compile`, `path_query`, `path_query_matches`, `query`). |
+| `libdata::merge` | RFC 7396 `merge_patch`, RFC 6902 atomic `apply_patch` (`patch_from_doc`/`patch_to_doc`), configurable `deep_merge` (4 `ArrayMerge` strategies), and structural `diff` / `diff_to_patch`. |
+| `libdata` (root) | Unified `detect_format`, `parse`, `parse_with_limits`, `format`, and `convert` across all 8 `core::Format` variants. |
+
+## Installation
 
 In `build.fol`:
 
@@ -15,17 +31,65 @@ build.add_dep({
 });
 ```
 
+## Quick Example
+
+```fol
+use std: pkg = {"std"};
+use data: pkg = {"libdata"};
+
+pro[] example(): non / data::core::DataError = {
+    var cfg: str = "[tun]\nname = \"vine0\"\nprefix_len = 33\n";
+    var doc: data::core::Doc = data::toml::parse(cfg) || report;
+    var tun: int = data::core::get_key([bor]doc, doc.root, "tun");
+
+    // Exact key and value source spans for downstream diagnostics.
+    var plen_id: int = data::core::get_key([bor]doc, tun, "prefix_len");
+    var val_span: data::core::Span = data::core::span_of([bor]doc, plen_id);
+    when(data::core::key_span_of([bor]doc, tun, "prefix_len")) {
+        on(key_span) {
+            std::io::echo_str("key line: " + std::fmt::int_to_str(key_span.line));
+        }
+        * {}
+    };
+    std::io::echo_str("val col: " + std::fmt::int_to_str(val_span.col));
+
+    // Cross-format conversion and RFC 6901 JSON Pointer lookup.
+    var as_json: str = data::convert(data::core::Format::Toml, data::core::Format::Json, cfg, true) || report;
+    var jdoc: data::core::Doc = data::json::parse(as_json) || report;
+    var name_id: int = data::query::pointer_get([bor]jdoc, jdoc.root, "/tun/name") || report;
+    when(data::core::as_str([bor]jdoc, name_id)) {
+        on(name) { std::io::echo_str(name); }
+        * {}
+    };
+    return;
+};
+```
+
+## Hardening & Limits
+
+Every parser, writer, and merge operation accepts `core::Limits` (`limits_default()`, `limits_strict()`, `limits_luna()`):
+
+- `max_depth` (`128` default): checked before every recursive/stack step (`ErrorKind::LimitDepth`).
+- `max_bytes` (`16 MiB`), `max_nodes` (`500,000`), `max_keys_per_object` (`65,536`), `max_encoded_bytes` (`64 MiB`).
+- `max_alias_expansions` (`1,000`) & `max_alias_ratio` (`100`): defeats YAML billion-laughs bombs (`ErrorKind::LimitAlias`) alongside active-stack cycle detection (`ErrorKind::CyclicAlias`).
+- Strict UTF-8 validation (`ErrorKind::InvalidUtf8`), UTF-16 surrogate pair enforcement (`ErrorKind::InvalidUnicode`), and optional `track_spans = false` for bulk ingestion.
+
 ## Commands
 
 Build recipes live in `.make.lua` for [oslo](https://github.com/termworks/oslo):
 
 ```sh
 oslo make fmt       # format all FOL files
-oslo make check     # typecheck and verify proofs
-oslo make test      # run test suite
+oslo make check     # typecheck and verify formal thm proofs
+oslo make test      # run conformance, fuzz, and security test suite
 oslo make verify    # fmt-check + check + test
-oslo make build     # build static library into .fol/install/
+oslo make build     # build static library into .fol/install/lib/liblibdata.a
 ```
+
+## Documentation & Attribution
+
+- Full user guide and API reference: [`book/`](book/src/SUMMARY.md)
+- Standards, conformance suites, and attributions: [`ACKNOWLEDGMENT.md`](ACKNOWLEDGMENT.md)
 
 ## License
 
