@@ -1,0 +1,123 @@
+// JSON (RFC 8259), JSONC, JSON5, RFC 8785 JCS, and streaming pull reader facade.
+
+use std: pkg = {"std"};
+use core: loc = {"../core"};
+
+typ[exp] JsonOpts: rec = {
+    allow_comments: bol,
+    allow_trailing_commas: bol,
+    allow_single_quotes: bol,
+    allow_unquoted_keys: bol,
+    allow_hex_ints: bol,
+    allow_special_floats: bol,
+    allow_leading_plus: bol,
+    allow_multiline_str: bol,
+    allow_bom: bol,
+    duplicate_keys: core::DupKeyPolicy,
+    limits: core::Limits,
+};
+
+typ[exp] JsonFmtOpts: rec = {
+    pretty: bol,
+    indent: int,
+    sort_keys: bol,
+    canonical_jcs: bol,
+    escape_html: bol,
+    trailing_newline: bol,
+    limits: core::Limits,
+};
+
+fun[exp] opts_strict(): JsonOpts = {
+    return {
+        allow_comments = false,
+        allow_trailing_commas = false,
+        allow_single_quotes = false,
+        allow_unquoted_keys = false,
+        allow_hex_ints = false,
+        allow_special_floats = false,
+        allow_leading_plus = false,
+        allow_multiline_str = false,
+        allow_bom = false,
+        duplicate_keys = core::DupKeyPolicy::Reject,
+        limits = core::limits_default(),
+    };
+};
+
+fun[exp] opts_jsonc(): JsonOpts = {
+    var[mut] o: JsonOpts = opts_strict();
+    o.allow_comments = true;
+    o.allow_trailing_commas = true;
+    o.allow_bom = true;
+    return o;
+};
+
+fun[exp] opts_json5(): JsonOpts = {
+    return {
+        allow_comments = true,
+        allow_trailing_commas = true,
+        allow_single_quotes = true,
+        allow_unquoted_keys = true,
+        allow_hex_ints = true,
+        allow_special_floats = true,
+        allow_leading_plus = true,
+        allow_multiline_str = true,
+        allow_bom = true,
+        duplicate_keys = core::DupKeyPolicy::Reject,
+        limits = core::limits_default(),
+    };
+};
+
+fun[exp] fmt_compact(): JsonFmtOpts = {
+    return {
+        pretty = false,
+        indent = 2,
+        sort_keys = false,
+        canonical_jcs = false,
+        escape_html = false,
+        trailing_newline = false,
+        limits = core::limits_default(),
+    };
+};
+
+fun[exp] fmt_pretty(): JsonFmtOpts = {
+    var[mut] o: JsonFmtOpts = fmt_compact();
+    o.pretty = true;
+    return o;
+};
+
+fun[exp] fmt_jcs(): JsonFmtOpts = {
+    var[mut] o: JsonFmtOpts = fmt_compact();
+    o.canonical_jcs = true;
+    o.sort_keys = true;
+    return o;
+};
+
+pro[exp] parse(text: str): core::Doc / core::DataError = {
+    var opts: JsonOpts = opts_strict();
+    var doc: core::Doc = parse_with(text, [bor]opts) || report;
+    return doc;
+};
+
+pro[exp] format(doc[bor]: core::Doc, id: int): str / core::DataError = {
+    var opts: JsonFmtOpts = fmt_compact();
+    var s: str = format_with(doc, id, [bor]opts) || report;
+    return s;
+};
+
+pro[exp] format_pretty(doc[bor]: core::Doc, id: int): str / core::DataError = {
+    var opts: JsonFmtOpts = fmt_pretty();
+    var s: str = format_with(doc, id, [bor]opts) || report;
+    return s;
+};
+
+pro[exp] format_canonical(doc[bor]: core::Doc, id: int): str / core::DataError = {
+    var opts: JsonFmtOpts = fmt_jcs();
+    var s: str = format_with(doc, id, [bor]opts) || report;
+    return s;
+};
+
+pro[exp] format_with(doc[bor]: core::Doc, id: int, opts[bor]: JsonFmtOpts): str / core::DataError = {
+    var[mut] out: vec[u8] = {};
+    write_json(doc, id, opts, [mut, bor]out) || report;
+    return .str_from_bytes([mov]out);
+};

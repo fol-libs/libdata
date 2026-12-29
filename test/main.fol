@@ -14,6 +14,7 @@ pro[] main(): int = {
     var[mut] bad: int = 0;
     bad = bad + expect_true("libdata version is non-empty", libdata::VERSION == "0.1.0");
     bad = bad + test_core_all();
+    bad = bad + test_json_all();
     std::io::echo_str("failures: " + std::fmt::int_to_str(bad));
     return bad;
 };

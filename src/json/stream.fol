@@ -1,0 +1,372 @@
+// Streaming pull parser (JsonReader / JsonEvent) with O(1) memory per token.
+
+typ[exp] JsonEvent: ent = {
+    con Null;
+    con Bool: bol;
+    con Int: int;
+    con Flt: flt;
+    con Str: str;
+    con Key: str;
+    con StartArray;
+    con EndArray;
+    con StartObject;
+    con EndObject;
+    con Eof;
+};
+
+typ[exp] JsonEventSpan: rec = {
+    event: JsonEvent,
+    span: core::Span,
+};
+
+typ[exp] JsonReader: rec = {
+    src: vec[u8],
+    pos: int,
+    line: int,
+    col: int,
+    stack: vec[u8],
+    expect: u8,
+    opts: JsonOpts,
+};
+
+con FRAME_ARR: int = 1;
+con FRAME_OBJ: int = 2;
+
+con ST_START: int = 0;
+con ST_VALUE: int = 1;
+con ST_ARR_FIRST: int = 2;
+con ST_ARR_NEXT: int = 3;
+con ST_OBJ_FIRST: int = 4;
+con ST_OBJ_NEXT: int = 5;
+con ST_OBJ_COLON: int = 6;
+con ST_DONE: int = 7;
+
+fun[exp] reader_new(text: str, opts: JsonOpts): JsonReader = {
+    return {
+        src = .str_bytes(text),
+        pos = 0,
+        line = 1,
+        col = 1,
+        stack = {},
+        expect = core::to_u8(ST_START),
+        opts = opts,
+    };
+};
+
+fun next_state_after_value(stack[bor]: vec[u8]): u8 = {
+    var depth: int = .len(stack);
+    if (depth == 0) { return core::to_u8(ST_DONE); };
+    var top: int = core::u8_to_int(stack[depth - 1]);
+    if (top == FRAME_ARR) { return core::to_u8(ST_ARR_NEXT); };
+    return core::to_u8(ST_OBJ_NEXT);
+};
+
+pro sync_pos(r[mut, bor]: JsonReader, p[bor]: JsonPos): non = {
+    r.pos = p.pos;
+    r.line = p.line;
+    r.col = p.col;
+    return;
+};
+
+pro read_value_event(
+    src[bor]: vec[u8],
+    p[mut, bor]: JsonPos,
+    opts[bor]: JsonOpts,
+    stack[mut, bor]: vec[u8],
+    expect_out[mut, bor]: u8,
+): JsonEventSpan / core::DataError = {
+    skip_ws_and_comments(src, p, opts) || report;
+    var sp0: core::Span = pos_here(src, [bor]p);
+    core::check_depth([bor]opts.limits, sp0, "", .len(stack)) || report;
+    var b: int = pos_peek(src, [bor]p);
+    if (b < 0) {
+        report core::make_error(core::ErrorKind::UnexpectedEof, sp0, "", "unexpected end of JSON stream");
+    };
+
+    if (b == 110 and match_literal(src, [bor]p, "null")) {
+        var start: int = p.pos;
+        var sl: int = p.line;
+        var sc: int = p.col;
+        advance_ascii(p, 4);
+        var sp: core::Span = pos_span([bor]p, start, sl, sc);
+        expect_out = next_state_after_value([bor]stack);
+        return { event = JsonEvent::Null, span = sp };
+    };
+    if (b == 116 and match_literal(src, [bor]p, "true")) {
+        var start: int = p.pos;
+        var sl: int = p.line;
+        var sc: int = p.col;
+        advance_ascii(p, 4);
+        var sp: core::Span = pos_span([bor]p, start, sl, sc);
+        expect_out = next_state_after_value([bor]stack);
+        return { event = JsonEvent::Bool(true), span = sp };
+    };
+    if (b == 102 and match_literal(src, [bor]p, "false")) {
+        var start: int = p.pos;
+        var sl: int = p.line;
+        var sc: int = p.col;
+        advance_ascii(p, 5);
+        var sp: core::Span = pos_span([bor]p, start, sl, sc);
+        expect_out = next_state_after_value([bor]stack);
+        return { event = JsonEvent::Bool(false), span = sp };
+    };
+    if (b == 34 or (b == 39 and opts.allow_single_quotes)) {
+        var ps: ParsedStr = parse_string_tok(src, p, opts) || report;
+        expect_out = next_state_after_value([bor]stack);
+        return { event = JsonEvent::Str(ps.val), span = ps.span };
+    };
+    if (b == 91) {
+        var start: int = p.pos;
+        var sl: int = p.line;
+        var sc: int = p.col;
+        var _ob: int = pos_bump(src, p);
+        var sp: core::Span = pos_span([bor]p, start, sl, sc);
+        stack.push(core::to_u8(FRAME_ARR));
+        expect_out = core::to_u8(ST_ARR_FIRST);
+        return { event = JsonEvent::StartArray, span = sp };
+    };
+    if (b == 123) {
+        var start: int = p.pos;
+        var sl: int = p.line;
+        var sc: int = p.col;
+        var _ob: int = pos_bump(src, p);
+        var sp: core::Span = pos_span([bor]p, start, sl, sc);
+        stack.push(core::to_u8(FRAME_OBJ));
+        expect_out = core::to_u8(ST_OBJ_FIRST);
+        return { event = JsonEvent::StartObject, span = sp };
+    };
+    if ((b >= 48 and b <= 57) or b == 45 or (opts.allow_leading_plus and (b == 43 or b == 46)) or (opts.allow_special_floats and (b == 73 or b == 78))) {
+        var pn: ParsedNum = parse_number_tok(src, p, opts) || report;
+        expect_out = next_state_after_value([bor]stack);
+        if (pn.is_flt) {
+            return { event = JsonEvent::Flt(pn.flt_val), span = pn.span };
+        };
+        return { event = JsonEvent::Int(pn.int_val), span = pn.span };
+    };
+    report core::make_error(core::ErrorKind::Syntax, sp0, "", "unexpected character in JSON stream");
+};
+
+pro read_key_event(
+    src[bor]: vec[u8],
+    p[mut, bor]: JsonPos,
+    opts[bor]: JsonOpts,
+    expect_out[mut, bor]: u8,
+): JsonEventSpan / core::DataError = {
+    var kb: int = pos_peek(src, [bor]p);
+    var[mut] pk: ParsedStr = { val = "", span = core::span_empty() };
+    if (kb == 34 or (kb == 39 and opts.allow_single_quotes)) {
+        pk = parse_string_tok(src, p, opts) || report;
+    } else if (opts.allow_unquoted_keys and (is_ident_start_byte(kb) or kb == 92)) {
+        pk = parse_ident_key_tok(src, p) || report;
+    } else if (kb < 0) {
+        report core::make_error(core::ErrorKind::UnexpectedEof, pos_here(src, [bor]p), "", "unterminated object in stream");
+    } else {
+        report core::make_error(core::ErrorKind::Syntax, pos_here(src, [bor]p), "", "expected object key in stream");
+    };
+    expect_out = core::to_u8(ST_OBJ_COLON);
+    return { event = JsonEvent::Key(pk.val), span = pk.span };
+};
+
+pro[exp] next_event(r[mut, bor]: JsonReader): JsonEventSpan / core::DataError = {
+    var[mut] st: int = core::u8_to_int(r.expect);
+    if (st == ST_START) {
+        var n: int = .len(r.src);
+        if (n > r.opts.limits.max_bytes) {
+            report core::make_error(core::ErrorKind::LimitBytes, core::span_empty(), "", "JSON stream exceeds max_bytes");
+        };
+        core::validate_utf8([bor]r.src) || report;
+        if (n >= 3 and core::u8_to_int(r.src[0]) == 239 and core::u8_to_int(r.src[1]) == 187 and core::u8_to_int(r.src[2]) == 191) {
+            if (not r.opts.allow_bom) {
+                report core::make_error(core::ErrorKind::Syntax, core::span_make(0, 3, 1, 1), "", "UTF-8 BOM not allowed in strict JSON");
+            };
+            r.pos = 3;
+        };
+        r.expect = core::to_u8(ST_VALUE);
+        st = ST_VALUE;
+    };
+
+    var[mut] p: JsonPos = { pos = r.pos, line = r.line, col = r.col };
+    var[mut] next_exp: u8 = r.expect;
+    skip_ws_and_comments([bor]r.src, [mut, bor]p, [bor]r.opts) || report;
+
+    if (st == ST_DONE) {
+        if (p.pos != .len(r.src)) {
+            report core::make_error(core::ErrorKind::Syntax, pos_here([bor]r.src, [bor]p), "", "trailing data after JSON value");
+        };
+        sync_pos(r, [bor]p);
+        return { event = JsonEvent::Eof, span = core::span_make(p.pos, p.pos, p.line, p.col) };
+    };
+
+    if (st == ST_VALUE) {
+        var ev: JsonEventSpan = read_value_event([bor]r.src, [mut, bor]p, [bor]r.opts, [mut, bor]r.stack, [mut, bor]next_exp) || report;
+        sync_pos(r, [bor]p);
+        r.expect = next_exp;
+        return ev;
+    };
+
+    if (st == ST_OBJ_COLON) {
+        if (pos_peek([bor]r.src, [bor]p) != 58) {
+            report core::make_error(core::ErrorKind::Syntax, pos_here([bor]r.src, [bor]p), "", "expected ':' after object key");
+        };
+        var _cl: int = pos_bump([bor]r.src, [mut, bor]p);
+        var ev: JsonEventSpan = read_value_event([bor]r.src, [mut, bor]p, [bor]r.opts, [mut, bor]r.stack, [mut, bor]next_exp) || report;
+        sync_pos(r, [bor]p);
+        r.expect = next_exp;
+        return ev;
+    };
+
+    if (st == ST_ARR_FIRST) {
+        if (pos_peek([bor]r.src, [bor]p) == 93) {
+            var start: int = p.pos;
+            var sl: int = p.line;
+            var sc: int = p.col;
+            var _cb: int = pos_bump([bor]r.src, [mut, bor]p);
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            sync_pos(r, [bor]p);
+            var _pop: opt[u8] = r.stack.pop();
+            r.expect = next_state_after_value([bor]r.stack);
+            return { event = JsonEvent::EndArray, span = sp };
+        };
+        var ev: JsonEventSpan = read_value_event([bor]r.src, [mut, bor]p, [bor]r.opts, [mut, bor]r.stack, [mut, bor]next_exp) || report;
+        sync_pos(r, [bor]p);
+        r.expect = next_exp;
+        return ev;
+    };
+
+    if (st == ST_ARR_NEXT) {
+        var sep: int = pos_peek([bor]r.src, [bor]p);
+        if (sep == 93) {
+            var start: int = p.pos;
+            var sl: int = p.line;
+            var sc: int = p.col;
+            var _cb: int = pos_bump([bor]r.src, [mut, bor]p);
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            sync_pos(r, [bor]p);
+            var _pop: opt[u8] = r.stack.pop();
+            r.expect = next_state_after_value([bor]r.stack);
+            return { event = JsonEvent::EndArray, span = sp };
+        };
+        if (sep == 44) {
+            var _cm: int = pos_bump([bor]r.src, [mut, bor]p);
+            skip_ws_and_comments([bor]r.src, [mut, bor]p, [bor]r.opts) || report;
+            if (pos_peek([bor]r.src, [bor]p) == 93) {
+                if (not r.opts.allow_trailing_commas) {
+                    report core::make_error(core::ErrorKind::Syntax, pos_here([bor]r.src, [bor]p), "", "trailing comma in array");
+                };
+                var start: int = p.pos;
+                var sl: int = p.line;
+                var sc: int = p.col;
+                var _cb: int = pos_bump([bor]r.src, [mut, bor]p);
+                var sp: core::Span = pos_span([bor]p, start, sl, sc);
+                sync_pos(r, [bor]p);
+                var _pop: opt[u8] = r.stack.pop();
+                r.expect = next_state_after_value([bor]r.stack);
+                return { event = JsonEvent::EndArray, span = sp };
+            };
+            var ev: JsonEventSpan = read_value_event([bor]r.src, [mut, bor]p, [bor]r.opts, [mut, bor]r.stack, [mut, bor]next_exp) || report;
+            sync_pos(r, [bor]p);
+            r.expect = next_exp;
+            return ev;
+        };
+        if (sep < 0) {
+            report core::make_error(core::ErrorKind::UnexpectedEof, pos_here([bor]r.src, [bor]p), "", "unterminated array");
+        };
+        report core::make_error(core::ErrorKind::Syntax, pos_here([bor]r.src, [bor]p), "", "expected ',' or ']' in array");
+    };
+
+    if (st == ST_OBJ_FIRST) {
+        if (pos_peek([bor]r.src, [bor]p) == 125) {
+            var start: int = p.pos;
+            var sl: int = p.line;
+            var sc: int = p.col;
+            var _cb: int = pos_bump([bor]r.src, [mut, bor]p);
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            sync_pos(r, [bor]p);
+            var _pop: opt[u8] = r.stack.pop();
+            r.expect = next_state_after_value([bor]r.stack);
+            return { event = JsonEvent::EndObject, span = sp };
+        };
+        var ev: JsonEventSpan = read_key_event([bor]r.src, [mut, bor]p, [bor]r.opts, [mut, bor]next_exp) || report;
+        sync_pos(r, [bor]p);
+        r.expect = next_exp;
+        return ev;
+    };
+
+    if (st == ST_OBJ_NEXT) {
+        var sep: int = pos_peek([bor]r.src, [bor]p);
+        if (sep == 125) {
+            var start: int = p.pos;
+            var sl: int = p.line;
+            var sc: int = p.col;
+            var _cb: int = pos_bump([bor]r.src, [mut, bor]p);
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            sync_pos(r, [bor]p);
+            var _pop: opt[u8] = r.stack.pop();
+            r.expect = next_state_after_value([bor]r.stack);
+            return { event = JsonEvent::EndObject, span = sp };
+        };
+        if (sep == 44) {
+            var _cm: int = pos_bump([bor]r.src, [mut, bor]p);
+            skip_ws_and_comments([bor]r.src, [mut, bor]p, [bor]r.opts) || report;
+            if (pos_peek([bor]r.src, [bor]p) == 125) {
+                if (not r.opts.allow_trailing_commas) {
+                    report core::make_error(core::ErrorKind::Syntax, pos_here([bor]r.src, [bor]p), "", "trailing comma in object");
+                };
+                var start: int = p.pos;
+                var sl: int = p.line;
+                var sc: int = p.col;
+                var _cb: int = pos_bump([bor]r.src, [mut, bor]p);
+                var sp: core::Span = pos_span([bor]p, start, sl, sc);
+                sync_pos(r, [bor]p);
+                var _pop: opt[u8] = r.stack.pop();
+                r.expect = next_state_after_value([bor]r.stack);
+                return { event = JsonEvent::EndObject, span = sp };
+            };
+            var ev: JsonEventSpan = read_key_event([bor]r.src, [mut, bor]p, [bor]r.opts, [mut, bor]next_exp) || report;
+            sync_pos(r, [bor]p);
+            r.expect = next_exp;
+            return ev;
+        };
+        if (sep < 0) {
+            report core::make_error(core::ErrorKind::UnexpectedEof, pos_here([bor]r.src, [bor]p), "", "unterminated object");
+        };
+        report core::make_error(core::ErrorKind::Syntax, pos_here([bor]r.src, [bor]p), "", "expected ',' or '}' in object");
+    };
+
+    report core::make_error(core::ErrorKind::Syntax, pos_here([bor]r.src, [bor]p), "", "invalid JSON stream state");
+};
+
+// Consume and discard the next complete JSON value (scalar or nested container).
+pro[exp] skip_value(r[mut, bor]: JsonReader): non / core::DataError = {
+    var first: JsonEventSpan = next_event(r) || report;
+    var[mut] depth: int = 0;
+    when(first.event) {
+        is(JsonEvent::StartArray) { depth = 1; }
+        is(JsonEvent::StartObject) { depth = 1; }
+        is(JsonEvent::Null) { return; }
+        is(JsonEvent::Bool(_v)) { return; }
+        is(JsonEvent::Int(_v)) { return; }
+        is(JsonEvent::Flt(_v)) { return; }
+        is(JsonEvent::Str(_v)) { return; }
+        is(JsonEvent::Eof) {
+            report core::make_error(core::ErrorKind::UnexpectedEof, first.span, "", "no value to skip");
+        }
+        * {
+            report core::make_error(core::ErrorKind::Syntax, first.span, "", "expected JSON value to skip");
+        }
+    };
+    while (depth > 0) {
+        var ev: JsonEventSpan = next_event(r) || report;
+        when(ev.event) {
+            is(JsonEvent::StartArray) { depth = depth + 1; }
+            is(JsonEvent::StartObject) { depth = depth + 1; }
+            is(JsonEvent::EndArray) { depth = depth - 1; }
+            is(JsonEvent::EndObject) { depth = depth - 1; }
+            is(JsonEvent::Eof) {
+                report core::make_error(core::ErrorKind::UnexpectedEof, ev.span, "", "unexpected EOF while skipping JSON value");
+            }
+            * {}
+        };
+    };
+    return;
+};

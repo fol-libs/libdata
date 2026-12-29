@@ -1,0 +1,736 @@
+// Strict RFC 8259, JSONC, and JSON5 recursive-descent DOM parser with source spans.
+
+typ JsonPos: rec = {
+    pos: int,
+    line: int,
+    col: int,
+};
+
+typ ParsedNum: rec = {
+    is_flt: bol,
+    int_val: int,
+    flt_val: flt,
+    span: core::Span,
+};
+
+typ ParsedStr: rec = {
+    val: str,
+    span: core::Span,
+};
+
+fun pos_span(p[bor]: JsonPos, start: int, line: int, col: int): core::Span = {
+    return core::span_make(start, p.pos, line, col);
+};
+
+fun pos_here(src[bor]: vec[u8], p[bor]: JsonPos): core::Span = {
+    var end_off: int = .min(p.pos + 1, .len(src));
+    return core::span_make(p.pos, end_off, p.line, p.col);
+};
+
+fun pos_peek(src[bor]: vec[u8], p[bor]: JsonPos): int = {
+    if (p.pos >= .len(src)) { return 0 - 1; };
+    return core::u8_to_int(src[p.pos]);
+};
+
+fun pos_peek_at(src[bor]: vec[u8], p[bor]: JsonPos, off: int): int = {
+    var idx: int = p.pos + off;
+    if (idx < 0 or idx >= .len(src)) { return 0 - 1; };
+    return core::u8_to_int(src[idx]);
+};
+
+pro pos_bump(src[bor]: vec[u8], p[mut, bor]: JsonPos): int = {
+    if (p.pos >= .len(src)) { return 0 - 1; };
+    var ch: int = core::u8_to_int(src[p.pos]);
+    p.pos = p.pos + 1;
+    if (ch == 10) {
+        p.line = p.line + 1;
+        p.col = 1;
+    } else if (ch == 13) {
+        if (p.pos < .len(src) and core::u8_to_int(src[p.pos]) == 10) {
+            p.pos = p.pos + 1;
+        };
+        p.line = p.line + 1;
+        p.col = 1;
+    } else {
+        p.col = p.col + 1;
+    };
+    return ch;
+};
+
+fun is_json5_mode(opts[bor]: JsonOpts): bol = {
+    return opts.allow_unquoted_keys or opts.allow_single_quotes or opts.allow_multiline_str;
+};
+
+// Advance past whitespace and optional JSONC/JSON5 comments.
+pro skip_ws_and_comments(src[bor]: vec[u8], p[mut, bor]: JsonPos, opts[bor]: JsonOpts): non / core::DataError = {
+    var n: int = .len(src);
+    var j5: bol = is_json5_mode(opts);
+    while (p.pos < n) {
+        var b: int = core::u8_to_int(src[p.pos]);
+        if (b == 32 or b == 9 or b == 10 or b == 13) {
+            var _ch: int = pos_bump(src, p);
+        } else if (j5 and (b == 11 or b == 12)) {
+            var _ch: int = pos_bump(src, p);
+        } else if (j5 and b == 194 and p.pos + 1 < n and core::u8_to_int(src[p.pos + 1]) == 160) {
+            p.pos = p.pos + 2;
+            p.col = p.col + 1;
+        } else if (j5 and b == 239 and p.pos + 2 < n and core::u8_to_int(src[p.pos + 1]) == 187 and core::u8_to_int(src[p.pos + 2]) == 191) {
+            p.pos = p.pos + 3;
+            p.col = p.col + 1;
+        } else if (j5 and b == 226 and p.pos + 2 < n and core::u8_to_int(src[p.pos + 1]) == 128 and (core::u8_to_int(src[p.pos + 2]) == 168 or core::u8_to_int(src[p.pos + 2]) == 169)) {
+            p.pos = p.pos + 3;
+            p.line = p.line + 1;
+            p.col = 1;
+        } else if (opts.allow_comments and b == 47) {
+            var nxt: int = pos_peek_at(src, [bor]p, 1);
+            if (nxt == 47) {
+                var _a: int = pos_bump(src, p);
+                var _b: int = pos_bump(src, p);
+                while (p.pos < n) {
+                    var ch: int = core::u8_to_int(src[p.pos]);
+                    if (ch == 10 or ch == 13) { break; };
+                    var _k: int = pos_bump(src, p);
+                };
+            } else if (nxt == 42) {
+                var start: int = p.pos;
+                var sl: int = p.line;
+                var sc: int = p.col;
+                var _a: int = pos_bump(src, p);
+                var _b: int = pos_bump(src, p);
+                var[mut] closed: bol = false;
+                while (p.pos < n) {
+                    if (core::u8_to_int(src[p.pos]) == 42 and pos_peek_at(src, [bor]p, 1) == 47) {
+                        var _c1: int = pos_bump(src, p);
+                        var _c2: int = pos_bump(src, p);
+                        closed = true;
+                        break;
+                    };
+                    var _k: int = pos_bump(src, p);
+                };
+                if (not closed) {
+                    report core::make_error(
+                        core::ErrorKind::UnexpectedEof,
+                        core::span_make(start, p.pos, sl, sc),
+                        "",
+                        "unterminated block comment",
+                    );
+                };
+            } else {
+                break;
+            };
+        } else {
+            break;
+        };
+    };
+    return;
+};
+
+fun match_literal(src[bor]: vec[u8], p[bor]: JsonPos, lit: str): bol = {
+    var lb: vec[u8] = .str_bytes(lit);
+    var ln: int = .len(lb);
+    if (p.pos + ln > .len(src)) { return false; };
+    var[mut] i: int = 0;
+    while (i < ln) {
+        if (src[p.pos + i] != lb[i]) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+pro advance_ascii(p[mut, bor]: JsonPos, count: int): non = {
+    p.pos = p.pos + count;
+    p.col = p.col + count;
+    return;
+};
+
+// Parse single- or double-quoted JSON/JSON5 string with full UTF-16 surrogate pair joining.
+pro parse_string_tok(src[bor]: vec[u8], p[mut, bor]: JsonPos, opts[bor]: JsonOpts): ParsedStr / core::DataError = {
+    var start: int = p.pos;
+    var sl: int = p.line;
+    var sc: int = p.col;
+    var quote: int = pos_peek(src, [bor]p);
+    if (quote != 34 and not (quote == 39 and opts.allow_single_quotes)) {
+        report core::make_error(core::ErrorKind::Syntax, pos_here(src, [bor]p), "", "expected string");
+    };
+    var _q: int = pos_bump(src, p);
+    var n: int = .len(src);
+    var[mut] out: vec[u8] = {};
+    var j5: bol = is_json5_mode(opts);
+
+    while (p.pos < n) {
+        var b: int = core::u8_to_int(src[p.pos]);
+        if (b == quote) {
+            var _endq: int = pos_bump(src, p);
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            return { val = .str_from_bytes([mov]out), span = sp };
+        };
+        if (b == 92) {
+            var esc_start: int = p.pos;
+            var esc_l: int = p.line;
+            var esc_c: int = p.col;
+            var _bs: int = pos_bump(src, p);
+            if (p.pos >= n) {
+                report core::make_error(
+                    core::ErrorKind::UnexpectedEof,
+                    core::span_make(esc_start, p.pos, esc_l, esc_c),
+                    "",
+                    "unterminated escape sequence",
+                );
+            };
+            var e: int = core::u8_to_int(src[p.pos]);
+            if (e == 34) { out.push(core::to_u8(34)); var _x: int = pos_bump(src, p); }
+            else if (e == 92) { out.push(core::to_u8(92)); var _x: int = pos_bump(src, p); }
+            else if (e == 47) { out.push(core::to_u8(47)); var _x: int = pos_bump(src, p); }
+            else if (e == 98) { out.push(core::to_u8(8)); var _x: int = pos_bump(src, p); }
+            else if (e == 102) { out.push(core::to_u8(12)); var _x: int = pos_bump(src, p); }
+            else if (e == 110) { out.push(core::to_u8(10)); var _x: int = pos_bump(src, p); }
+            else if (e == 114) { out.push(core::to_u8(13)); var _x: int = pos_bump(src, p); }
+            else if (e == 116) { out.push(core::to_u8(9)); var _x: int = pos_bump(src, p); }
+            else if (e == 117) {
+                var _u: int = pos_bump(src, p);
+                var cp: int = core::parse_hex_range(src, p.pos, 4);
+                if (cp < 0) {
+                    report core::make_error(
+                        core::ErrorKind::InvalidUnicode,
+                        core::span_make(esc_start, .min(p.pos + 4, n), esc_l, esc_c),
+                        "",
+                        "invalid \\uXXXX hex escape",
+                    );
+                };
+                advance_ascii(p, 4);
+                if (core::is_high_surrogate(cp)) {
+                    if (p.pos + 6 > n or core::u8_to_int(src[p.pos]) != 92 or core::u8_to_int(src[p.pos + 1]) != 117) {
+                        report core::make_error(
+                            core::ErrorKind::InvalidUnicode,
+                            core::span_make(esc_start, p.pos, esc_l, esc_c),
+                            "",
+                            "unpaired high UTF-16 surrogate",
+                        );
+                    };
+                    var lo: int = core::parse_hex_range(src, p.pos + 2, 4);
+                    if (lo < 0 or not core::is_low_surrogate(lo)) {
+                        report core::make_error(
+                            core::ErrorKind::InvalidUnicode,
+                            core::span_make(esc_start, p.pos + 6, esc_l, esc_c),
+                            "",
+                            "invalid low UTF-16 surrogate",
+                        );
+                    };
+                    advance_ascii(p, 6);
+                    var combined: int = core::decode_surrogate_pair(cp, lo);
+                    var _ok: bol = core::encode_utf8_cp([mut, bor]out, combined);
+                } else if (core::is_low_surrogate(cp)) {
+                    report core::make_error(
+                        core::ErrorKind::InvalidUnicode,
+                        core::span_make(esc_start, p.pos, esc_l, esc_c),
+                        "",
+                        "unpaired low UTF-16 surrogate",
+                    );
+                } else {
+                    var _ok: bol = core::encode_utf8_cp([mut, bor]out, cp);
+                };
+            } else if (opts.allow_multiline_str and (e == 10 or e == 13)) {
+                var _nl: int = pos_bump(src, p);
+            } else if (opts.allow_multiline_str and e == 226 and p.pos + 2 < n and core::u8_to_int(src[p.pos + 1]) == 128 and (core::u8_to_int(src[p.pos + 2]) == 168 or core::u8_to_int(src[p.pos + 2]) == 169)) {
+                p.pos = p.pos + 3;
+                p.line = p.line + 1;
+                p.col = 1;
+            } else if (j5 and e == 39) {
+                out.push(core::to_u8(39));
+                var _x: int = pos_bump(src, p);
+            } else if (j5 and e == 118) {
+                out.push(core::to_u8(11));
+                var _x: int = pos_bump(src, p);
+            } else if (j5 and e == 48) {
+                var nxt_d: int = pos_peek_at(src, [bor]p, 1);
+                if (nxt_d >= 48 and nxt_d <= 57) {
+                    report core::make_error(
+                        core::ErrorKind::InvalidEscape,
+                        core::span_make(esc_start, p.pos + 2, esc_l, esc_c),
+                        "",
+                        "octal escape not permitted in JSON5",
+                    );
+                };
+                out.push(core::to_u8(0));
+                var _x: int = pos_bump(src, p);
+            } else if (j5 and e == 120) {
+                var _x: int = pos_bump(src, p);
+                var hx: int = core::parse_hex_range(src, p.pos, 2);
+                if (hx < 0) {
+                    report core::make_error(
+                        core::ErrorKind::InvalidEscape,
+                        core::span_make(esc_start, .min(p.pos + 2, n), esc_l, esc_c),
+                        "",
+                        "invalid \\xXX hex escape",
+                    );
+                };
+                advance_ascii(p, 2);
+                var _ok: bol = core::encode_utf8_cp([mut, bor]out, hx);
+            } else if (j5 and not (e >= 49 and e <= 57)) {
+                out.push(src[p.pos]);
+                var _x: int = pos_bump(src, p);
+            } else {
+                report core::make_error(
+                    core::ErrorKind::InvalidEscape,
+                    core::span_make(esc_start, p.pos + 1, esc_l, esc_c),
+                    "",
+                    "invalid string escape sequence",
+                );
+            };
+        } else if (b < 32) {
+            report core::make_error(
+                core::ErrorKind::Syntax,
+                pos_here(src, [bor]p),
+                "",
+                "unescaped control character in string",
+            );
+        } else {
+            out.push(src[p.pos]);
+            p.pos = p.pos + 1;
+            if (b < 128 or b >= 192) {
+                p.col = p.col + 1;
+            };
+        };
+    };
+    report core::make_error(
+        core::ErrorKind::UnexpectedEof,
+        core::span_make(start, p.pos, sl, sc),
+        "",
+        "unterminated string literal",
+    );
+};
+
+fun is_ident_start_byte(b: int): bol = {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 36 or b >= 128;
+};
+
+fun is_ident_cont_byte(b: int): bol = {
+    return is_ident_start_byte(b) or (b >= 48 and b <= 57);
+};
+
+// Parse JSON5 unquoted ECMAScript identifier object key.
+pro parse_ident_key_tok(src[bor]: vec[u8], p[mut, bor]: JsonPos): ParsedStr / core::DataError = {
+    var start: int = p.pos;
+    var sl: int = p.line;
+    var sc: int = p.col;
+    var n: int = .len(src);
+    var[mut] out: vec[u8] = {};
+    var[mut] first: bol = true;
+    while (p.pos < n) {
+        var b: int = core::u8_to_int(src[p.pos]);
+        if (b == 92 and pos_peek_at(src, [bor]p, 1) == 117) {
+            var cp: int = core::parse_hex_range(src, p.pos + 2, 4);
+            if (cp < 0 or core::is_surrogate(cp)) {
+                report core::make_error(core::ErrorKind::InvalidUnicode, pos_here(src, [bor]p), "", "invalid unicode escape in identifier key");
+            };
+            advance_ascii(p, 6);
+            var _ok: bol = core::encode_utf8_cp([mut, bor]out, cp);
+            first = false;
+        } else if ((first and is_ident_start_byte(b)) or (not first and is_ident_cont_byte(b))) {
+            out.push(src[p.pos]);
+            p.pos = p.pos + 1;
+            if (b < 128 or b >= 192) { p.col = p.col + 1; };
+            first = false;
+        } else {
+            break;
+        };
+    };
+    if (.len(out) == 0) {
+        report core::make_error(core::ErrorKind::Syntax, pos_here(src, [bor]p), "", "expected object key");
+    };
+    return { val = .str_from_bytes([mov]out), span = pos_span([bor]p, start, sl, sc) };
+};
+
+// Parse strict RFC 8259 or JSON5 number token into exact i64 or f64.
+pro parse_number_tok(src[bor]: vec[u8], p[mut, bor]: JsonPos, opts[bor]: JsonOpts): ParsedNum / core::DataError = {
+    var start: int = p.pos;
+    var sl: int = p.line;
+    var sc: int = p.col;
+    var n: int = .len(src);
+    var[mut] neg: bol = false;
+    var b0: int = pos_peek(src, [bor]p);
+    if (b0 == 45) {
+        neg = true;
+        advance_ascii(p, 1);
+    } else if (b0 == 43) {
+        if (not opts.allow_leading_plus) {
+            report core::make_error(core::ErrorKind::InvalidNumber, pos_here(src, [bor]p), "", "leading '+' not allowed in strict JSON");
+        };
+        advance_ascii(p, 1);
+    };
+
+    // JSON5 special floats: Infinity, NaN (with optional sign).
+    if (opts.allow_special_floats) {
+        if (match_literal(src, [bor]p, "Infinity")) {
+            advance_ascii(p, 8);
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            if (neg) { return { is_flt = true, int_val = 0, flt_val = core::neg_inf(), span = sp }; };
+            return { is_flt = true, int_val = 0, flt_val = core::pos_inf(), span = sp };
+        };
+        if (match_literal(src, [bor]p, "NaN")) {
+            advance_ascii(p, 3);
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            return { is_flt = true, int_val = 0, flt_val = core::canonical_nan(), span = sp };
+        };
+    };
+
+    // JSON5 hexadecimal integers: 0x... / 0X...
+    if (opts.allow_hex_ints and pos_peek(src, [bor]p) == 48) {
+        var nx: int = pos_peek_at(src, [bor]p, 1);
+        if (nx == 120 or nx == 88) {
+            advance_ascii(p, 2);
+            var hex_start: int = p.pos;
+            while (p.pos < n and core::hex_val(core::u8_to_int(src[p.pos])) >= 0) {
+                advance_ascii(p, 1);
+            };
+            if (p.pos == hex_start) {
+                report core::make_error(core::ErrorKind::InvalidNumber, pos_span([bor]p, start, sl, sc), "", "missing hex digits after 0x");
+            };
+            var hbytes: vec[u8] = core::bytes_slice(src, hex_start, p.pos);
+            var[mut] hstr: str = .str_from_bytes([mov]hbytes);
+            if (neg) { hstr = "-" + hstr; };
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            when(core::parse_i64_radix(hstr, 16, false)) {
+                on(iv) { return { is_flt = false, int_val = iv, flt_val = 0.0, span = sp }; }
+                * { report core::make_error(core::ErrorKind::InvalidNumber, sp, "", "hex integer out of i64 range"); }
+            };
+        };
+    };
+
+    var digits_start: int = p.pos;
+    var[mut] has_int_digits: bol = false;
+    var[mut] is_float: bol = false;
+    var[mut] leading_dot: bol = false;
+    var[mut] trailing_dot: bol = false;
+
+    var cur_b: int = pos_peek(src, [bor]p);
+    if (cur_b == 48) {
+        has_int_digits = true;
+        advance_ascii(p, 1);
+        var after0: int = pos_peek(src, [bor]p);
+        if (after0 >= 48 and after0 <= 57) {
+            report core::make_error(core::ErrorKind::InvalidNumber, pos_span([bor]p, start, sl, sc), "", "leading zeros not permitted");
+        };
+    } else if (cur_b >= 49 and cur_b <= 57) {
+        has_int_digits = true;
+        while (p.pos < n) {
+            var d: int = core::u8_to_int(src[p.pos]);
+            if (d < 48 or d > 57) { break; };
+            advance_ascii(p, 1);
+        };
+    } else if (cur_b == 46 and opts.allow_leading_plus) {
+        leading_dot = true;
+    } else {
+        report core::make_error(core::ErrorKind::InvalidNumber, pos_span([bor]p, start, sl, sc), "", "invalid number");
+    };
+
+    if (pos_peek(src, [bor]p) == 46) {
+        is_float = true;
+        advance_ascii(p, 1);
+        var frac_start: int = p.pos;
+        while (p.pos < n) {
+            var d: int = core::u8_to_int(src[p.pos]);
+            if (d < 48 or d > 57) { break; };
+            advance_ascii(p, 1);
+        };
+        if (p.pos == frac_start) {
+            if (not opts.allow_leading_plus or not has_int_digits) {
+                report core::make_error(core::ErrorKind::InvalidNumber, pos_span([bor]p, start, sl, sc), "", "expected fractional digits after '.'");
+            };
+            trailing_dot = true;
+        };
+    };
+
+    var eb: int = pos_peek(src, [bor]p);
+    if (eb == 101 or eb == 69) {
+        is_float = true;
+        advance_ascii(p, 1);
+        var esign: int = pos_peek(src, [bor]p);
+        if (esign == 43 or esign == 45) {
+            advance_ascii(p, 1);
+        };
+        var exp_start: int = p.pos;
+        while (p.pos < n) {
+            var d: int = core::u8_to_int(src[p.pos]);
+            if (d < 48 or d > 57) { break; };
+            advance_ascii(p, 1);
+        };
+        if (p.pos == exp_start) {
+            report core::make_error(core::ErrorKind::InvalidNumber, pos_span([bor]p, start, sl, sc), "", "expected exponent digits");
+        };
+    };
+
+    var sp: core::Span = pos_span([bor]p, start, sl, sc);
+    var raw_slice: vec[u8] = core::bytes_slice(src, digits_start, p.pos);
+    var raw_body: str = .str_from_bytes([mov]raw_slice);
+    var[mut] norm: str = raw_body;
+    if (leading_dot) { norm = "0" + norm; };
+    if (trailing_dot) {
+        var dot_i: int = std::strn::find(norm, ".");
+        if (dot_i >= 0) {
+            var left: str = std::strn::sub(norm, 0, dot_i + 1);
+            var right: str = std::strn::sub(norm, dot_i + 1, .len(norm) - dot_i - 1);
+            norm = left + "0" + right;
+        };
+    };
+    if (neg) { norm = "-" + norm; };
+
+    if (not is_float) {
+        when(core::parse_i64_strict(norm)) {
+            on(iv) { return { is_flt = false, int_val = iv, flt_val = 0.0, span = sp }; }
+            * {}
+        };
+    };
+    when(core::parse_f64_finite(norm)) {
+        on(fv) { return { is_flt = true, int_val = 0, flt_val = fv, span = sp }; }
+        * { report core::make_error(core::ErrorKind::InvalidNumber, sp, "", "number overflows f64"); }
+    };
+};
+
+pro parse_value_dom(
+    src[bor]: vec[u8],
+    p[mut, bor]: JsonPos,
+    opts[bor]: JsonOpts,
+    budget[mut, bor]: core::Budget,
+    doc[mut, bor]: core::Doc,
+    depth: int,
+): int / core::DataError = {
+    skip_ws_and_comments(src, p, opts) || report;
+    var sp0: core::Span = pos_here(src, [bor]p);
+    core::check_depth([bor]opts.limits, sp0, "", depth) || report;
+    var b: int = pos_peek(src, [bor]p);
+    if (b < 0) {
+        report core::make_error(core::ErrorKind::UnexpectedEof, sp0, "", "unexpected end of JSON input");
+    };
+    var track: bol = opts.limits.track_spans;
+
+    // Null literal.
+    if (b == 110) {
+        if (match_literal(src, [bor]p, "null")) {
+            var start: int = p.pos;
+            var sl: int = p.line;
+            var sc: int = p.col;
+            advance_ascii(p, 4);
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            core::charge_node(budget, sp, "", 0) || report;
+            return core::push_null(doc, sp, track);
+        };
+        report core::make_error(core::ErrorKind::Syntax, sp0, "", "unexpected token starting with 'n'");
+    };
+
+    // Boolean literals.
+    if (b == 116) {
+        if (match_literal(src, [bor]p, "true")) {
+            var start: int = p.pos;
+            var sl: int = p.line;
+            var sc: int = p.col;
+            advance_ascii(p, 4);
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            core::charge_node(budget, sp, "", 0) || report;
+            return core::push_bool(doc, true, sp, track);
+        };
+        report core::make_error(core::ErrorKind::Syntax, sp0, "", "unexpected token starting with 't'");
+    };
+    if (b == 102) {
+        if (match_literal(src, [bor]p, "false")) {
+            var start: int = p.pos;
+            var sl: int = p.line;
+            var sc: int = p.col;
+            advance_ascii(p, 5);
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            core::charge_node(budget, sp, "", 0) || report;
+            return core::push_bool(doc, false, sp, track);
+        };
+        report core::make_error(core::ErrorKind::Syntax, sp0, "", "unexpected token starting with 'f'");
+    };
+
+    // String literal.
+    if (b == 34 or (b == 39 and opts.allow_single_quotes)) {
+        var ps: ParsedStr = parse_string_tok(src, p, opts) || report;
+        core::charge_node(budget, ps.span, "", .len(ps.val)) || report;
+        return core::push_str(doc, ps.val, ps.span, track);
+    };
+
+    // Array container.
+    if (b == 91) {
+        var start: int = p.pos;
+        var sl: int = p.line;
+        var sc: int = p.col;
+        var _ob: int = pos_bump(src, p);
+        var[mut] items: vec[int] = {};
+        skip_ws_and_comments(src, p, opts) || report;
+        if (pos_peek(src, [bor]p) == 93) {
+            var _cb: int = pos_bump(src, p);
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            core::charge_node(budget, sp, "", 0) || report;
+            return core::push_array(doc, [mov]items, sp, track);
+        };
+        while (true) {
+            var elem: int = parse_value_dom(src, p, opts, budget, doc, depth + 1) || report;
+            items.push(elem);
+            skip_ws_and_comments(src, p, opts) || report;
+            var sep: int = pos_peek(src, [bor]p);
+            if (sep == 44) {
+                var _cm: int = pos_bump(src, p);
+                skip_ws_and_comments(src, p, opts) || report;
+                if (pos_peek(src, [bor]p) == 93) {
+                    if (not opts.allow_trailing_commas) {
+                        report core::make_error(core::ErrorKind::Syntax, pos_here(src, [bor]p), "", "trailing comma in array");
+                    };
+                    var _cb: int = pos_bump(src, p);
+                    break;
+                };
+            } else if (sep == 93) {
+                var _cb: int = pos_bump(src, p);
+                break;
+            } else if (sep < 0) {
+                report core::make_error(core::ErrorKind::UnexpectedEof, pos_here(src, [bor]p), "", "unterminated array");
+            } else {
+                report core::make_error(core::ErrorKind::Syntax, pos_here(src, [bor]p), "", "expected ',' or ']' in array");
+            };
+        };
+        var sp: core::Span = pos_span([bor]p, start, sl, sc);
+        core::charge_node(budget, sp, "", 0) || report;
+        return core::push_array(doc, [mov]items, sp, track);
+    };
+
+    // Object container.
+    if (b == 123) {
+        var start: int = p.pos;
+        var sl: int = p.line;
+        var sc: int = p.col;
+        var _ob: int = pos_bump(src, p);
+        var[mut] pairs: vec[core::Pair] = {};
+        var[mut] collected: vec[bol] = {};
+        skip_ws_and_comments(src, p, opts) || report;
+        if (pos_peek(src, [bor]p) == 125) {
+            var _cb: int = pos_bump(src, p);
+            var sp: core::Span = pos_span([bor]p, start, sl, sc);
+            core::charge_node(budget, sp, "", 0) || report;
+            return core::push_object(doc, [mov]pairs, sp, track);
+        };
+        while (true) {
+            var kb: int = pos_peek(src, [bor]p);
+            var[mut] pk: ParsedStr = { val = "", span = core::span_empty() };
+            if (kb == 34 or (kb == 39 and opts.allow_single_quotes)) {
+                pk = parse_string_tok(src, p, opts) || report;
+            } else if (opts.allow_unquoted_keys and (is_ident_start_byte(kb) or kb == 92)) {
+                pk = parse_ident_key_tok(src, p) || report;
+            } else if (kb < 0) {
+                report core::make_error(core::ErrorKind::UnexpectedEof, pos_here(src, [bor]p), "", "unterminated object");
+            } else {
+                report core::make_error(core::ErrorKind::Syntax, pos_here(src, [bor]p), "", "expected object key");
+            };
+            core::charge_bytes(budget, pk.span, "", .len(pk.val)) || report;
+            skip_ws_and_comments(src, p, opts) || report;
+            if (pos_peek(src, [bor]p) != 58) {
+                report core::make_error(core::ErrorKind::Syntax, pos_here(src, [bor]p), "", "expected ':' after object key");
+            };
+            var _cl: int = pos_bump(src, p);
+            var vid: int = parse_value_dom(src, p, opts, budget, doc, depth + 1) || report;
+
+            var[mut] dup_idx: int = 0 - 1;
+            var pn: int = .len(pairs);
+            var[mut] pi: int = 0;
+            while (pi < pn) {
+                if (pairs[pi].key == pk.val) {
+                    dup_idx = pi;
+                    break;
+                };
+                pi = pi + 1;
+            };
+            if (dup_idx >= 0) {
+                when(opts.duplicate_keys) {
+                    is(core::DupKeyPolicy::Reject) {
+                        report core::make_error(core::ErrorKind::DuplicateKey, pk.span, pk.val, "duplicate object key: " + pk.val);
+                    }
+                    is(core::DupKeyPolicy::LastWins) {
+                        pairs[dup_idx] = { key = pk.val, key_span = pk.span, val = vid };
+                    }
+                    is(core::DupKeyPolicy::FirstWins) {}
+                    is(core::DupKeyPolicy::CollectArray) {
+                        if (collected[dup_idx]) {
+                            core::array_push(doc, pairs[dup_idx].val, vid) || report;
+                        } else {
+                            var[mut] arr_items: vec[int] = {};
+                            arr_items.push(pairs[dup_idx].val);
+                            arr_items.push(vid);
+                            core::charge_node(budget, pk.span, pk.val, 0) || report;
+                            var arr_id: int = core::push_array(doc, [mov]arr_items, pk.span, track);
+                            pairs[dup_idx] = { key = pk.val, key_span = pairs[dup_idx].key_span, val = arr_id };
+                            collected[dup_idx] = true;
+                        };
+                    }
+                    * {}
+                };
+            } else {
+                var pr: core::Pair = { key = pk.val, key_span = pk.span, val = vid };
+                pairs.push([mov]pr);
+                collected.push(false);
+                core::check_keys([bor]opts.limits, pk.span, pk.val, .len(pairs)) || report;
+            };
+
+            skip_ws_and_comments(src, p, opts) || report;
+            var sep: int = pos_peek(src, [bor]p);
+            if (sep == 44) {
+                var _cm: int = pos_bump(src, p);
+                skip_ws_and_comments(src, p, opts) || report;
+                if (pos_peek(src, [bor]p) == 125) {
+                    if (not opts.allow_trailing_commas) {
+                        report core::make_error(core::ErrorKind::Syntax, pos_here(src, [bor]p), "", "trailing comma in object");
+                    };
+                    var _cb: int = pos_bump(src, p);
+                    break;
+                };
+            } else if (sep == 125) {
+                var _cb: int = pos_bump(src, p);
+                break;
+            } else if (sep < 0) {
+                report core::make_error(core::ErrorKind::UnexpectedEof, pos_here(src, [bor]p), "", "unterminated object");
+            } else {
+                report core::make_error(core::ErrorKind::Syntax, pos_here(src, [bor]p), "", "expected ',' or '}' in object");
+            };
+        };
+        var sp: core::Span = pos_span([bor]p, start, sl, sc);
+        core::charge_node(budget, sp, "", 0) || report;
+        return core::push_object(doc, [mov]pairs, sp, track);
+    };
+
+    // Numeric literal (including JSON5 +, ., Infinity, NaN).
+    if ((b >= 48 and b <= 57) or b == 45 or (opts.allow_leading_plus and (b == 43 or b == 46)) or (opts.allow_special_floats and (b == 73 or b == 78))) {
+        var pn: ParsedNum = parse_number_tok(src, p, opts) || report;
+        core::charge_node(budget, pn.span, "", 0) || report;
+        if (pn.is_flt) {
+            return core::push_flt(doc, pn.flt_val, pn.span, track);
+        };
+        return core::push_int(doc, pn.int_val, pn.span, track);
+    };
+
+    report core::make_error(core::ErrorKind::Syntax, sp0, "", "unexpected character in JSON value");
+};
+
+pro[exp] parse_with(text: str, opts[bor]: JsonOpts): core::Doc / core::DataError = {
+    var src: vec[u8] = .str_bytes(text);
+    var n: int = .len(src);
+    if (n > opts.limits.max_bytes) {
+        report core::make_error(core::ErrorKind::LimitBytes, core::span_empty(), "", "JSON input exceeds max_bytes");
+    };
+    core::validate_utf8([bor]src) || report;
+    var[mut] start_pos: int = 0;
+    if (n >= 3 and core::u8_to_int(src[0]) == 239 and core::u8_to_int(src[1]) == 187 and core::u8_to_int(src[2]) == 191) {
+        if (not opts.allow_bom) {
+            report core::make_error(core::ErrorKind::Syntax, core::span_make(0, 3, 1, 1), "", "UTF-8 BOM not allowed in strict JSON");
+        };
+        start_pos = 3;
+    };
+    var[mut] p: JsonPos = { pos = start_pos, line = 1, col = 1 };
+    var[mut] budget: core::Budget = core::budget_new(opts.limits, n);
+    var[mut] doc: core::Doc = core::doc_new();
+    var root: int = parse_value_dom([bor]src, [mut, bor]p, opts, [mut, bor]budget, [mut, bor]doc, 0) || report;
+    skip_ws_and_comments([bor]src, [mut, bor]p, opts) || report;
+    if (p.pos != n) {
+        report core::make_error(core::ErrorKind::Syntax, pos_here([bor]src, [bor]p), "", "trailing data after JSON value");
+    };
+    doc.root = root;
+    return doc;
+};

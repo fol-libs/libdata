@@ -1,0 +1,157 @@
+// Compact, pretty, HTML-safe, and RFC 8785 JCS JSON writer into vec[u8].
+
+pro write_json_str(s: str, escape_html: bol, out[mut, bor]: vec[u8]): non = {
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    out.push(core::to_u8(34));
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 34) { out.push(92); out.push(34); }
+        else if (c == 92) { out.push(92); out.push(92); }
+        else if (c == 8) { out.push(92); out.push(98); }
+        else if (c == 12) { out.push(92); out.push(102); }
+        else if (c == 10) { out.push(92); out.push(110); }
+        else if (c == 13) { out.push(92); out.push(114); }
+        else if (c == 9) { out.push(92); out.push(116); }
+        else if (c < 32) {
+            core::bytes_push_str(out, "\\u" + core::fmt_hex4_lower(c));
+        } else if (escape_html and (c == 60 or c == 62 or c == 38)) {
+            core::bytes_push_str(out, "\\u" + core::fmt_hex4_lower(c));
+        } else {
+            out.push(b[i]);
+        };
+        i = i + 1;
+    };
+    out.push(core::to_u8(34));
+    return;
+};
+
+pro write_indent(out[mut, bor]: vec[u8], depth: int, indent: int): non = {
+    var total: int = depth * indent;
+    var[mut] i: int = 0;
+    while (i < total) {
+        out.push(core::to_u8(32));
+        i = i + 1;
+    };
+    return;
+};
+
+pro write_json_node(
+    doc[bor]: core::Doc,
+    id: int,
+    depth: int,
+    opts[bor]: JsonFmtOpts,
+    out[mut, bor]: vec[u8],
+): non / core::DataError = {
+    var sp: core::Span = core::span_of(doc, id);
+    core::check_depth([bor]opts.limits, sp, "", depth) || report;
+    if (id < 0 or id >= .len(doc.nodes)) {
+        report core::make_error(core::ErrorKind::IndexOutOfBounds, core::span_empty(), "", "invalid node id for JSON output");
+    };
+    var pretty: bol = opts.pretty and not opts.canonical_jcs;
+    var indent: int = .max(0, opts.indent);
+    var k: int = doc.nodes[id].kind;
+    when(k) {
+        case(core::KIND_NULL) {
+            core::bytes_push_str(out, "null");
+        }
+        case(core::KIND_BOOL) {
+            if (doc.nodes[id].bol_val) {
+                core::bytes_push_str(out, "true");
+            } else {
+                core::bytes_push_str(out, "false");
+            };
+        }
+        case(core::KIND_INT) {
+            core::bytes_push_str(out, std::fmt::int_to_str(doc.nodes[id].int_val));
+        }
+        case(core::KIND_FLT) {
+            var f: flt = doc.nodes[id].flt_val;
+            if (.is_nan(f) or .is_inf(f)) {
+                report core::make_error(core::ErrorKind::UnsupportedInFormat, sp, "", "JSON cannot represent NaN or Infinity");
+            };
+            if (opts.canonical_jcs) {
+                core::bytes_push_str(out, core::fmt_float_jcs(f));
+            } else {
+                core::bytes_push_str(out, core::fmt_float_text(f));
+            };
+        }
+        case(core::KIND_STR) {
+            if (doc.nodes[id].is_raw_bytes) {
+                if (not core::is_valid_utf8([bor]doc.nodes[id].raw_bytes)) {
+                    report core::make_error(core::ErrorKind::InvalidUtf8, sp, "", "JSON strings must be valid UTF-8");
+                };
+                var s: str = .str_from_bytes(doc.nodes[id].raw_bytes);
+                write_json_str(s, opts.escape_html and not opts.canonical_jcs, out);
+            } else {
+                write_json_str(doc.nodes[id].str_val, opts.escape_html and not opts.canonical_jcs, out);
+            };
+        }
+        case(core::KIND_DATETIME) {
+            write_json_str(core::datetime_format([bor]doc.nodes[id].dt_val), false, out);
+        }
+        case(core::KIND_ARRAY) {
+            var n: int = .len(doc.nodes[id].items);
+            out.push(core::to_u8(91));
+            if (n > 0) {
+                if (pretty) { out.push(core::to_u8(10)); };
+                var[mut] i: int = 0;
+                while (i < n) {
+                    if (pretty) { write_indent(out, depth + 1, indent); };
+                    write_json_node(doc, doc.nodes[id].items[i], depth + 1, opts, out) || report;
+                    if (i + 1 < n) { out.push(core::to_u8(44)); };
+                    if (pretty) { out.push(core::to_u8(10)); };
+                    i = i + 1;
+                };
+                if (pretty) { write_indent(out, depth, indent); };
+            };
+            out.push(core::to_u8(93));
+        }
+        case(core::KIND_OBJECT) {
+            var[mut] pairs: vec[core::Pair] = doc.nodes[id].pairs;
+            if (opts.canonical_jcs) {
+                core::sort_pairs_utf16([mut, bor]pairs);
+            } else if (opts.sort_keys) {
+                core::sort_pairs_utf8([mut, bor]pairs);
+            };
+            var n: int = .len(pairs);
+            out.push(core::to_u8(123));
+            if (n > 0) {
+                if (pretty) { out.push(core::to_u8(10)); };
+                var[mut] i: int = 0;
+                while (i < n) {
+                    if (pretty) { write_indent(out, depth + 1, indent); };
+                    write_json_str(pairs[i].key, opts.escape_html and not opts.canonical_jcs, out);
+                    out.push(core::to_u8(58));
+                    if (pretty) { out.push(core::to_u8(32)); };
+                    write_json_node(doc, pairs[i].val, depth + 1, opts, out) || report;
+                    if (i + 1 < n) { out.push(core::to_u8(44)); };
+                    if (pretty) { out.push(core::to_u8(10)); };
+                    i = i + 1;
+                };
+                if (pretty) { write_indent(out, depth, indent); };
+            };
+            out.push(core::to_u8(125));
+        }
+        * {
+            report core::make_error(core::ErrorKind::UnsupportedInFormat, sp, "", "unknown node kind");
+        }
+    };
+    core::check_encoded([bor]opts.limits, sp, "", .len(out)) || report;
+    return;
+};
+
+pro[exp] write_json(
+    doc[bor]: core::Doc,
+    id: int,
+    opts[bor]: JsonFmtOpts,
+    out[mut, bor]: vec[u8],
+): non / core::DataError = {
+    write_json_node(doc, id, 0, opts, out) || report;
+    if (opts.trailing_newline and not opts.canonical_jcs) {
+        out.push(core::to_u8(10));
+        core::check_encoded([bor]opts.limits, core::span_empty(), "", .len(out)) || report;
+    };
+    return;
+};
