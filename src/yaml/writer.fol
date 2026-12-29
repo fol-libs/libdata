@@ -18,12 +18,33 @@ fun is_yaml12_reserved(s: str): bol = {
     return false;
 };
 
+fun has_yaml_special_utf8(b[bor]: vec[u8]): bol = {
+    var n: int = .len(b);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 194 and i + 1 < n) {
+            var c1: int = core::u8_to_int(b[i + 1]);
+            if (c1 >= 128 and c1 <= 159) { return true; };
+        } else if (c == 226 and i + 2 < n and core::u8_to_int(b[i + 1]) == 128) {
+            var c2: int = core::u8_to_int(b[i + 2]);
+            if (c2 == 168 or c2 == 169) { return true; };
+        } else if (c == 239 and i + 2 < n and core::u8_to_int(b[i + 1]) == 187 and core::u8_to_int(b[i + 2]) == 191) {
+            return true;
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
 fun yaml_needs_quoting(s: str, quote_v11: bol): bol = {
     var b: vec[u8] = .str_bytes(s);
     var n: int = .len(b);
     if (n == 0) { return true; };
+    if (s == "---" or s == "..." or std::strn::starts_with(s, "... ") or std::strn::starts_with(s, "...\t")) { return true; };
     if (is_yaml12_reserved(s)) { return true; };
     if (quote_v11 and is_yaml11_word(s)) { return true; };
+    if (has_yaml_special_utf8([bor]b)) { return true; };
     var first: int = core::u8_to_int(b[0]);
     var last: int = core::u8_to_int(b[n - 1]);
     if (first == 32 or first == 9 or last == 32 or last == 9) { return true; };
@@ -52,20 +73,38 @@ pro write_yaml_double_quoted(s: str, out[mut, bor]: vec[u8]): non = {
     var[mut] i: int = 0;
     while (i < n) {
         var c: int = core::u8_to_int(b[i]);
-        if (c == 34) { out.push(92); out.push(34); }
-        else if (c == 92) { out.push(92); out.push(92); }
-        else if (c == 0) { out.push(92); out.push(48); }
-        else if (c == 8) { out.push(92); out.push(98); }
-        else if (c == 9) { out.push(92); out.push(116); }
-        else if (c == 10) { out.push(92); out.push(110); }
-        else if (c == 12) { out.push(92); out.push(102); }
-        else if (c == 13) { out.push(92); out.push(114); }
-        else if (c < 32 or c == 127) {
-            core::bytes_push_str(out, "\\u" + core::fmt_hex4_upper(c));
+        if (c == 194 and i + 1 < n and core::u8_to_int(b[i + 1]) >= 128 and core::u8_to_int(b[i + 1]) <= 159) {
+            var c1: int = core::u8_to_int(b[i + 1]);
+            if (c1 == 133) {
+                out.push(92);
+                out.push(78);
+            } else {
+                core::bytes_push_str(out, "\\u" + core::fmt_hex4_upper(c1));
+            };
+            i = i + 2;
+        } else if (c == 226 and i + 2 < n and core::u8_to_int(b[i + 1]) == 128 and (core::u8_to_int(b[i + 2]) == 168 or core::u8_to_int(b[i + 2]) == 169)) {
+            out.push(92);
+            if (core::u8_to_int(b[i + 2]) == 168) { out.push(76); } else { out.push(80); };
+            i = i + 3;
+        } else if (c == 239 and i + 2 < n and core::u8_to_int(b[i + 1]) == 187 and core::u8_to_int(b[i + 2]) == 191) {
+            core::bytes_push_str(out, "\\uFEFF");
+            i = i + 3;
         } else {
-            out.push(b[i]);
+            if (c == 34) { out.push(92); out.push(34); }
+            else if (c == 92) { out.push(92); out.push(92); }
+            else if (c == 0) { out.push(92); out.push(48); }
+            else if (c == 8) { out.push(92); out.push(98); }
+            else if (c == 9) { out.push(92); out.push(116); }
+            else if (c == 10) { out.push(92); out.push(110); }
+            else if (c == 12) { out.push(92); out.push(102); }
+            else if (c == 13) { out.push(92); out.push(114); }
+            else if (c < 32 or c == 127) {
+                core::bytes_push_str(out, "\\u" + core::fmt_hex4_upper(c));
+            } else {
+                out.push(b[i]);
+            };
+            i = i + 1;
         };
-        i = i + 1;
     };
     out.push(core::to_u8(34));
     return;
@@ -74,6 +113,7 @@ pro write_yaml_double_quoted(s: str, out[mut, bor]: vec[u8]): non = {
 fun can_emit_yaml_block(s: str): bol = {
     if (std::strn::find(s, "\n") < 0) { return false; };
     var b: vec[u8] = .str_bytes(s);
+    if (has_yaml_special_utf8([bor]b)) { return false; };
     var n: int = .len(b);
     var[mut] has_visible: bol = false;
     var[mut] i: int = 0;
@@ -99,8 +139,13 @@ pro write_yaml_block_str(s: str, step: int, indent_cols: int, out[mut, bor]: vec
     var n: int = .len(s);
     var ends_nl: bol = n > 0 and std::strn::byte_at(s, n - 1) == 10;
     var ends_2nl: bol = n >= 2 and ends_nl and std::strn::byte_at(s, n - 2) == 10;
+    var[mut] first_non_nl: int = 0;
+    while (first_non_nl < n and std::strn::byte_at(s, first_non_nl) == 10) {
+        first_non_nl = first_non_nl + 1;
+    };
+    var needs_explicit_ind: bol = first_non_nl < n and std::strn::byte_at(s, first_non_nl) == 32;
     var[mut] hdr: str = "|";
-    if (n > 0 and std::strn::byte_at(s, 0) == 32 and step >= 1 and step <= 9) {
+    if (needs_explicit_ind and step >= 1 and step <= 9) {
         hdr = hdr + std::fmt::int_to_str(step);
     };
     if (not ends_nl) {
@@ -116,7 +161,9 @@ pro write_yaml_block_str(s: str, step: int, indent_cols: int, out[mut, bor]: vec
     var b: vec[u8] = .str_bytes(body);
     var bn: int = .len(b);
     var[mut] i: int = 0;
-    write_yaml_indent(out, indent_cols);
+    if (bn > 0 and core::u8_to_int(b[0]) != 10) {
+        write_yaml_indent(out, indent_cols);
+    };
     while (i < bn) {
         var c: int = core::u8_to_int(b[i]);
         if (c == 10) {

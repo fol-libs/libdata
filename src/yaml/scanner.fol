@@ -96,13 +96,23 @@ pro ypos_skip_comment(src[bor]: vec[u8], p[mut, bor]: YamlPos): non = {
     return;
 };
 
-pro ypos_skip_to_next_line(src[bor]: vec[u8], p[mut, bor]: YamlPos): non = {
+pro expect_yaml_eol(src[bor]: vec[u8], p[mut, bor]: YamlPos): non / core::DataError = {
     ypos_skip_inline_ws(src, p);
-    ypos_skip_comment(src, p);
-    if (ypos_peek(src, [bor]p) == 10 or ypos_peek(src, [bor]p) == 13) {
-        var _nl: int = ypos_bump(src, p);
+    if (ypos_peek(src, [bor]p) == 35) {
+        ypos_skip_comment(src, p);
     };
-    return;
+    var b: int = ypos_peek(src, [bor]p);
+    if (b < 0) { return; };
+    if (b == 10 or b == 13) {
+        var _nl: int = ypos_bump(src, p);
+        return;
+    };
+    report core::make_error(
+        core::ErrorKind::Syntax,
+        ypos_here(src, [bor]p),
+        "",
+        "unexpected trailing tokens on YAML line",
+    );
 };
 
 // Skip blank lines and comment-only lines, stopping at first content token on a line.
@@ -193,6 +203,31 @@ fun line_has_block_mapping_colon(src[bor]: vec[u8], p[bor]: YamlPos): bol = {
     if (b0 == 124 or b0 == 62) { return false; };
 
     var[mut] i: int = p.pos;
+    // Skip leading &anchor and !tag properties before checking for key + ':'.
+    while (i < n) {
+        var pb: int = core::u8_to_int(src[i]);
+        if (pb == 38) {
+            i = i + 1;
+            while (i < n and is_anchor_char(core::u8_to_int(src[i]))) { i = i + 1; };
+            while (i < n and is_yaml_space(core::u8_to_int(src[i]))) { i = i + 1; };
+        } else if (pb == 33) {
+            i = i + 1;
+            if (i < n and core::u8_to_int(src[i]) == 60) {
+                while (i < n and core::u8_to_int(src[i]) != 62) { i = i + 1; };
+                if (i < n) { i = i + 1; };
+            } else {
+                while (i < n and is_anchor_char(core::u8_to_int(src[i]))) { i = i + 1; };
+            };
+            while (i < n and is_yaml_space(core::u8_to_int(src[i]))) { i = i + 1; };
+        } else {
+            break;
+        };
+    };
+    if (i >= n or is_yaml_break(core::u8_to_int(src[i]))) { return false; };
+    var key_start: int = i;
+    var k0: int = core::u8_to_int(src[key_start]);
+    if (k0 == 124 or k0 == 62) { return false; };
+
     var[mut] in_sq: bol = false;
     var[mut] in_dq: bol = false;
     var[mut] flow_depth: int = 0;
@@ -221,10 +256,10 @@ fun line_has_block_mapping_colon(src[bor]: vec[u8], p[bor]: YamlPos): bol = {
                 i = i + 1;
             };
         } else {
-            if (b == 39 and flow_depth == 0 and i == p.pos) {
+            if (b == 39 and flow_depth == 0 and i == key_start) {
                 in_sq = true;
                 i = i + 1;
-            } else if (b == 34 and flow_depth == 0 and i == p.pos) {
+            } else if (b == 34 and flow_depth == 0 and i == key_start) {
                 in_dq = true;
                 i = i + 1;
             } else if (b == 91 or b == 123) {
@@ -233,7 +268,7 @@ fun line_has_block_mapping_colon(src[bor]: vec[u8], p[bor]: YamlPos): bol = {
             } else if (b == 93 or b == 125) {
                 if (flow_depth > 0) { flow_depth = flow_depth - 1; };
                 i = i + 1;
-            } else if (b == 35 and i > p.pos and is_yaml_space(core::u8_to_int(src[i - 1])) and flow_depth == 0) {
+            } else if (b == 35 and i > key_start and is_yaml_space(core::u8_to_int(src[i - 1])) and flow_depth == 0) {
                 return false;
             } else if (b == 58 and flow_depth == 0) {
                 var[mut] nxt: int = 0 - 1;

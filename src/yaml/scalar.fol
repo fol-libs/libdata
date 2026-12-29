@@ -250,14 +250,20 @@ pro parse_block_scalar(src[bor]: vec[u8], p[mut, bor]: YamlPos, parent_indent: i
                 var _nl: int = ypos_bump(src, p);
             };
             if (content_ind >= 0 and sp_count > content_ind) {
+                while (trailing_blanks > 0) {
+                    lines.push("");
+                    is_empty_line.push(true);
+                    trailing_blanks = trailing_blanks - 1;
+                };
                 var[mut] extra_sp: vec[u8] = {};
                 var[mut] ei: int = content_ind;
                 while (ei < sp_count) { extra_sp.push(core::to_u8(32)); ei = ei + 1; };
                 lines.push(.str_from_bytes([mov]extra_sp));
-                is_empty_line.push(true);
-                trailing_blanks = 0;
-            } else {
+                is_empty_line.push(false);
+            } else if (nb == 10 or nb == 13) {
                 trailing_blanks = trailing_blanks + 1;
+            } else {
+                break;
             };
         } else {
             if (sp_count == 0 and (is_doc_start(src, [bor]p) or is_doc_end(src, [bor]p))) {
@@ -518,6 +524,14 @@ fun parse_yaml_core_float(s: str): opt[flt] = {
     if (b0 == 43) { norm = std::strn::sub(s, 1, n - 1); };
     if (std::strn::starts_with(norm, ".")) { norm = "0" + norm; }
     else if (std::strn::starts_with(norm, "-.")) { norm = "-0." + std::strn::sub(norm, 2, .len(norm) - 2); };
+    if (has_dot and frac_d == 0) {
+        var dot_i: int = std::strn::find(norm, ".");
+        if (dot_i >= 0) {
+            var left: str = std::strn::sub(norm, 0, dot_i + 1);
+            var right: str = std::strn::sub(norm, dot_i + 1, .len(norm) - dot_i - 1);
+            norm = left + "0" + right;
+        };
+    };
     var f: flt = .parse_flt(norm, core::canonical_nan());
     if (.is_nan(f)) { return nil; };
     return f;
@@ -535,6 +549,12 @@ pro resolve_yaml_scalar(
     var ntag: str = normalize_yaml_tag(tag);
     var s: str = tok.text;
 
+    if (ntag == "seq") {
+        report core::make_error(core::ErrorKind::TypeMismatch, tok.span, "", "!!seq tag cannot be applied to a scalar");
+    };
+    if (ntag == "map") {
+        report core::make_error(core::ErrorKind::TypeMismatch, tok.span, "", "!!map tag cannot be applied to a scalar");
+    };
     if (ntag == "str") {
         core::charge_node(budget, tok.span, "", .len(s)) || report;
         return core::push_str(doc, s, tok.span, track);

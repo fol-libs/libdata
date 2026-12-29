@@ -248,10 +248,160 @@ pro test_yaml_anchors_and_security(): int = {
     return bad + 1;
 };
 
+pro yaml_rejects_kind(text: str, expected_name: str): bol = {
+    var _d: libdata::core::Doc = libdata::yaml::parse(text) || on(e) {
+        return libdata::core::error_kind_name(e.kind) == expected_name;
+    };
+    return false;
+};
+
+pro yaml_all_rejects_kind(text: str, expected_name: str): bol = {
+    var _ds: vec[libdata::core::Doc] = libdata::yaml::parse_all(text) || on(e) {
+        return libdata::core::error_kind_name(e.kind) == expected_name;
+    };
+    return false;
+};
+
+pro test_yaml_m10_strictness_and_roundtrip(): int = {
+    var[mut] bad: int = 0;
+
+    // P0-1: Strict EOL and document boundary rejections.
+    bad = bad + expect_yaml("yaml P0-1: bad indent a: 1 / '  b: 2' -> Syntax", yaml_rejects_kind("a: 1\n  b: 2\n", "syntax"));
+    bad = bad + expect_yaml("yaml P0-1: map then seq 'a: 1 / - x' -> Syntax", yaml_rejects_kind("a: 1\n- x\n", "syntax"));
+    bad = bad + expect_yaml("yaml P0-1: trailing garbage after quoted scalar -> Syntax", yaml_rejects_kind("a: \"hello\" GARBAGE\nb: 2\n", "syntax"));
+    bad = bad + expect_yaml("yaml P0-1: parse_all bad indent -> Syntax", yaml_all_rejects_kind("a: 1\n  b: 2\n", "syntax"));
+    bad = bad + expect_yaml("yaml P0-1: inline '--- a: 1 / b: 2' -> Syntax", yaml_rejects_kind("--- a: 1\nb: 2\n", "syntax"));
+
+    // Valid inline doc start values still work.
+    var d_arr: libdata::core::Doc = libdata::yaml::parse("--- [1, 2]\n") || on(_e) { return bad + 1; };
+    var d_scl: libdata::core::Doc = libdata::yaml::parse("--- hello\n") || on(_e) { return bad + 1; };
+    var[mut] scl_ok: bol = false;
+    when(libdata::core::as_str([bor]d_scl, d_scl.root)) { on(s) { scl_ok = s == "hello"; } * {} };
+    bad = bad + expect_yaml("yaml P0-1: inline '--- [1, 2]' and '--- hello' valid", libdata::core::len_of([bor]d_arr, d_arr.root) == 2 and scl_ok);
+
+    // P0-6: Anchors on compact seq-of-maps, mapping node, block map key, and flow map key.
+    var d_csm: libdata::core::Doc = libdata::yaml::parse("- &item a: 1\n  b: 2\n- *item\n") || on(_e) { return bad + 1; };
+    var csm0: int = libdata::core::get_at([bor]d_csm, d_csm.root, 0);
+    var csm1: int = libdata::core::get_at([bor]d_csm, d_csm.root, 1);
+    var[mut] csm_a: int = 0;
+    when(libdata::core::get_int([bor]d_csm, csm0, "a")) { on(v) { csm_a = v; } * {} };
+    var[mut] csm_b: int = 0;
+    when(libdata::core::get_int([bor]d_csm, csm0, "b")) { on(v) { csm_b = v; } * {} };
+    var[mut] csm_ref: str = "";
+    when(libdata::core::as_str([bor]d_csm, csm1)) { on(s) { csm_ref = s; } * {} };
+    bad = bad + expect_yaml("yaml P0-6: - &item a: 1 / b: 2 + *item", csm_a == 1 and csm_b == 2 and csm_ref == "a");
+
+    var d_msq: libdata::core::Doc = libdata::yaml::parse("- &item\n  a: 1\n  b: 2\n- *item\n") || on(_e) { return bad + 1; };
+    var msq0: int = libdata::core::get_at([bor]d_msq, d_msq.root, 0);
+    var msq1: int = libdata::core::get_at([bor]d_msq, d_msq.root, 1);
+    bad = bad + expect_yaml("yaml P0-6: - &item\\n  a: 1\\n  b: 2 + *item", libdata::core::doc_eq([bor]d_msq, msq0, [bor]d_msq, msq1));
+
+    var d_bk: libdata::core::Doc = libdata::yaml::parse("&k foo: bar\nref: *k\n") || on(_e) { return bad + 1; };
+    var[mut] bk_v: str = "";
+    when(libdata::core::get_str([bor]d_bk, d_bk.root, "foo")) { on(s) { bk_v = s; } * {} };
+    var[mut] bk_ref: str = "";
+    when(libdata::core::get_str([bor]d_bk, d_bk.root, "ref")) { on(s) { bk_ref = s; } * {} };
+    bad = bad + expect_yaml("yaml P0-6: block mapping key anchor &k foo: bar", bk_v == "bar" and bk_ref == "foo");
+
+    var d_fk: libdata::core::Doc = libdata::yaml::parse("{ &k a: 1, b: *k }\n") || on(_e) { return bad + 1; };
+    var[mut] fk_a: int = 0;
+    when(libdata::core::get_int([bor]d_fk, d_fk.root, "a")) { on(v) { fk_a = v; } * {} };
+    var[mut] fk_b: str = "";
+    when(libdata::core::get_str([bor]d_fk, d_fk.root, "b")) { on(s) { fk_b = s; } * {} };
+    bad = bad + expect_yaml("yaml P0-6: flow mapping key anchor { &k a: 1, b: *k }", fk_a == 1 and fk_b == "a");
+
+    // P0-6: Collection tag validation !!seq / !!map.
+    bad = bad + expect_yaml("yaml P0-6: !!seq {a: 1} -> TypeMismatch", yaml_rejects_kind("!!seq {a: 1}\n", "type_mismatch"));
+    bad = bad + expect_yaml("yaml P0-6: !!map [1] -> TypeMismatch", yaml_rejects_kind("!!map [1]\n", "type_mismatch"));
+    bad = bad + expect_yaml("yaml P0-6: !!seq hello -> TypeMismatch", yaml_rejects_kind("!!seq hello\n", "type_mismatch"));
+    bad = bad + expect_yaml("yaml P0-6: a: !!seq\\n  x: 1 -> TypeMismatch", yaml_rejects_kind("a: !!seq\n  x: 1\n", "type_mismatch"));
+
+    // P0-6: Illegal empty flow elements rejected.
+    bad = bad + expect_yaml("yaml P0-6: [1, , 2] -> Syntax", yaml_rejects_kind("[1, , 2]\n", "syntax"));
+    bad = bad + expect_yaml("yaml P0-6: [, 1] -> Syntax", yaml_rejects_kind("[, 1]\n", "syntax"));
+    bad = bad + expect_yaml("yaml P0-6: {a: 1, , b: 2} -> Syntax", yaml_rejects_kind("{a: 1, , b: 2}\n", "syntax"));
+
+    // P0-6: Core Schema trailing-dot floats 1. and 1.e2.
+    var d_fl: libdata::core::Doc = libdata::yaml::parse("a: 1.\nb: 1.e2\nc: -1.\n") || on(_e) { return bad + 1; };
+    var[mut] fa: flt = 0.0;
+    when(libdata::core::get_flt([bor]d_fl, d_fl.root, "a")) { on(v) { fa = v; } * {} };
+    var[mut] fb: flt = 0.0;
+    when(libdata::core::get_flt([bor]d_fl, d_fl.root, "b")) { on(v) { fb = v; } * {} };
+    var[mut] fc: flt = 0.0;
+    when(libdata::core::get_flt([bor]d_fl, d_fl.root, "c")) { on(v) { fc = v; } * {} };
+    bad = bad + expect_yaml("yaml P0-6: trailing-dot floats 1., 1.e2, -1.", fa == 1.0 and fb == 100.0 and fc == 0.0 - 1.0);
+
+    // P0-6: Space-only more-indented lines inside literal | and folded > block scalars.
+    var d_spb: libdata::core::Doc = libdata::yaml::parse("lit: |2\n  a\n\n    \n  b\nfld: >2\n  a\n    \n  b\n") || on(_e) { return bad + 1; };
+    var[mut] lit_sp: str = "";
+    when(libdata::core::get_str([bor]d_spb, d_spb.root, "lit")) { on(s) { lit_sp = s; } * {} };
+    var[mut] fld_sp: str = "";
+    when(libdata::core::get_str([bor]d_spb, d_spb.root, "fld")) { on(s) { fld_sp = s; } * {} };
+    bad = bad + expect_yaml("yaml P0-6: block scalar space-only more-indented lines", lit_sp == "a\n\n  \nb\n" and fld_sp == "a\n  \nb\n");
+
+    // P0-6 & P1-4: Emitter quoting of "...", "---", "\n a\n", C1 controls, LS/PS, and BOM.
+    var[mut] edoc: libdata::core::Doc = libdata::core::doc_new();
+    var sp0: libdata::core::Span = libdata::core::span_empty();
+    var[mut] b_c80: vec[u8] = {};
+    var _e1: bol = libdata::core::encode_utf8_cp([mut, bor]b_c80, 128);
+    var[mut] b_nel: vec[u8] = {};
+    var _e2: bol = libdata::core::encode_utf8_cp([mut, bor]b_nel, 133);
+    var[mut] b_c9f: vec[u8] = {};
+    var _e3: bol = libdata::core::encode_utf8_cp([mut, bor]b_c9f, 159);
+    var[mut] b_ls: vec[u8] = {};
+    var _e4: bol = libdata::core::encode_utf8_cp([mut, bor]b_ls, 8232);
+    var[mut] b_ps: vec[u8] = {};
+    var _e5: bol = libdata::core::encode_utf8_cp([mut, bor]b_ps, 8233);
+    var[mut] b_bom: vec[u8] = {};
+    var _e6: bol = libdata::core::encode_utf8_cp([mut, bor]b_bom, 65279);
+
+    var n_dots: int = libdata::core::add_str([mut, bor]edoc, "...", sp0);
+    var n_dash: int = libdata::core::add_str([mut, bor]edoc, "---", sp0);
+    var n_nlsp: int = libdata::core::add_str([mut, bor]edoc, "\n a\n", sp0);
+    var n_c80: int = libdata::core::add_str([mut, bor]edoc, .str_from_bytes([mov]b_c80), sp0);
+    var n_nel: int = libdata::core::add_str([mut, bor]edoc, .str_from_bytes([mov]b_nel), sp0);
+    var n_c9f: int = libdata::core::add_str([mut, bor]edoc, .str_from_bytes([mov]b_c9f), sp0);
+    var n_ls: int = libdata::core::add_str([mut, bor]edoc, .str_from_bytes([mov]b_ls), sp0);
+    var n_ps: int = libdata::core::add_str([mut, bor]edoc, .str_from_bytes([mov]b_ps), sp0);
+    var n_bom: int = libdata::core::add_str([mut, bor]edoc, .str_from_bytes([mov]b_bom), sp0);
+
+    var eroot: int = libdata::core::add_object([mut, bor]edoc, {}, sp0);
+    libdata::core::object_set([mut, bor]edoc, eroot, "dots", sp0, n_dots) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]edoc, eroot, "dash", sp0, n_dash) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]edoc, eroot, "nlsp", sp0, n_nlsp) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]edoc, eroot, "c80", sp0, n_c80) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]edoc, eroot, "nel", sp0, n_nel) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]edoc, eroot, "c9f", sp0, n_c9f) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]edoc, eroot, "ls", sp0, n_ls) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]edoc, eroot, "ps", sp0, n_ps) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]edoc, eroot, "bom", sp0, n_bom) || on(_e) { bad = bad + 1; };
+    edoc.root = eroot;
+
+    var[mut] bopts: libdata::yaml::YamlFmtOpts = libdata::yaml::fmt_default();
+    bopts.prefer_block_scalars = true;
+    var y_out: str = libdata::yaml::format_with([bor]edoc, edoc.root, [bor]bopts) || on(_e) { return bad + 1; };
+    var y_rep: libdata::core::Doc = libdata::yaml::parse(y_out) || on(_e) { return bad + 1; };
+    bad = bad + expect_yaml(
+        "yaml P0-6/P1-4: quotes '...', '|2' on '\\n a\\n', and escapes C1/LS/PS/BOM",
+        std::strn::find(y_out, "\"...\"") >= 0 and
+        std::strn::find(y_out, "|2\n") >= 0 and
+        std::strn::find(y_out, "\\u0080") >= 0 and
+        std::strn::find(y_out, "\\N") >= 0 and
+        std::strn::find(y_out, "\\u009F") >= 0 and
+        std::strn::find(y_out, "\\L") >= 0 and
+        std::strn::find(y_out, "\\P") >= 0 and
+        std::strn::find(y_out, "\\uFEFF") >= 0 and
+        libdata::core::doc_eq([bor]edoc, edoc.root, [bor]y_rep, y_rep.root),
+    );
+
+    return bad;
+};
+
 pro test_yaml_all(): int = {
     var[mut] bad: int = 0;
     bad = bad + test_yaml_core_schema_and_collections();
     bad = bad + test_yaml_block_scalars_and_multidoc();
     bad = bad + test_yaml_anchors_and_security();
+    bad = bad + test_yaml_m10_strictness_and_roundtrip();
     return bad;
 };
