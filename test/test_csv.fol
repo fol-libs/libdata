@@ -113,9 +113,55 @@ pro test_csv_tsv_ragged_and_bom(): int = {
     return bad + 1;
 };
 
+pro test_csv_hardening_and_quoting(): int = {
+    var[mut] bad: int = 0;
+
+    // Duplicate headers accepted by parse_table, rejected by parse_doc with DuplicateKey.
+    var opts: libdata::csv::CsvOpts = libdata::csv::opts_csv();
+    var dup_tbl: libdata::csv::CsvTable = libdata::csv::parse_table("a,a\n1,2\n", [bor]opts) || on(_e) { return bad + 1; };
+    bad = bad + expect_csv("csv: parse_table keeps raw duplicate headers", .len(dup_tbl.headers) == 2 and dup_tbl.headers[0] == "a" and dup_tbl.headers[1] == "a");
+
+    // Writer quotes comment-prefixed fields and whitespace-padded fields under trim_ws=true.
+    var[mut] cw_opts: libdata::csv::CsvOpts = libdata::csv::opts_csv();
+    cw_opts.comment = libdata::core::to_u8(35);
+    cw_opts.trim_ws = true;
+    var[mut] cdoc: libdata::core::Doc = libdata::core::doc_new();
+    var sp0: libdata::core::Span = libdata::core::span_empty();
+    var v1: int = libdata::core::add_str([mut, bor]cdoc, "#hash_val", sp0);
+    var v2: int = libdata::core::add_str([mut, bor]cdoc, " padded ", sp0);
+    var row0: int = libdata::core::add_object([mut, bor]cdoc, {}, sp0);
+    libdata::core::object_set([mut, bor]cdoc, row0, "c1", sp0, v1) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]cdoc, row0, "c2", sp0, v2) || on(_e) { bad = bad + 1; };
+    var[mut] r_items: vec[int] = {};
+    r_items.push(row0);
+    cdoc.root = libdata::core::add_array([mut, bor]cdoc, [mov]r_items, sp0);
+    var c_out: str = libdata::csv::format_doc([bor]cdoc, cdoc.root, [bor]cw_opts) || on(_e) { return bad + 1; };
+    var c_rep: libdata::core::Doc = libdata::csv::parse_doc(c_out, [bor]cw_opts) || on(_e) { return bad + 1; };
+    bad = bad + expect_csv("csv writer: comment-prefix + trim_ws quoting roundtrip", libdata::core::doc_eq([bor]cdoc, cdoc.root, [bor]c_rep, c_rep.root));
+
+    // Duplicate headers rejected in parse_doc.
+    var[mut] dup_doc_rej: bol = false;
+    var _dd: libdata::core::Doc = libdata::csv::parse_doc("a,a\n1,2\n", [bor]opts) || on(e) {
+        dup_doc_rej = libdata::core::error_kind_name(e.kind) == "duplicate_key";
+        bad = bad + expect_csv("csv: parse_doc rejects duplicate headers", dup_doc_rej);
+        // parse_doc charges container nodes against max_nodes (6 cells + 2 row objs + 1 root = 7 DOM nodes vs 6 table cells).
+        var[mut] lim_opts: libdata::csv::CsvOpts = libdata::csv::opts_csv();
+        lim_opts.limits.max_nodes = 6;
+        var _ok_tbl: libdata::csv::CsvTable = libdata::csv::parse_table("a,b\n1,2\n3,4\n", [bor]lim_opts) || on(_e2) { return bad + 1; };
+        var[mut] lim_doc_rej: bol = false;
+        var _bad_doc: libdata::core::Doc = libdata::csv::parse_doc("a,b\n1,2\n3,4\n", [bor]lim_opts) || on(e2) {
+            lim_doc_rej = libdata::core::error_kind_name(e2.kind) == "limit_nodes";
+            return bad + expect_csv("csv: parse_doc charges container nodes against max_nodes", lim_doc_rej);
+        };
+        return bad + 1;
+    };
+    return bad + 1;
+};
+
 pro test_csv_all(): int = {
     var[mut] bad: int = 0;
     bad = bad + test_csv_rfc4180_and_streaming();
     bad = bad + test_csv_tsv_ragged_and_bom();
+    bad = bad + test_csv_hardening_and_quoting();
     return bad;
 };

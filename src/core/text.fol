@@ -104,7 +104,7 @@ fun[exp] line_col_at(b[bor]: vec[u8], offset: int): Span = {
                 i = i + 1;
             };
         } else {
-            col = col + 1;
+            if (c < 128 or c >= 192) { col = col + 1; };
             i = i + 1;
         };
     };

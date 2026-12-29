@@ -245,11 +245,31 @@ pro[exp] parse_table(text: str, opts[bor]: CsvOpts): CsvTable / core::DataError 
 
 pro[exp] parse_doc(text: str, opts[bor]: CsvOpts): core::Doc / core::DataError = {
     var tbl: CsvTable = parse_table(text, opts) || report;
+    var[mut] budget: core::Budget = core::budget_new(opts.limits, .len(text));
     var[mut] doc: core::Doc = core::doc_new();
     var track: bol = opts.limits.track_spans;
     var[mut] row_ids: vec[int] = {};
     var rn: int = .len(tbl.rows);
     var hn: int = .len(tbl.headers);
+
+    if (opts.has_header) {
+        var[mut] hi: int = 0;
+        while (hi < hn) {
+            var[mut] hj: int = hi + 1;
+            while (hj < hn) {
+                if (tbl.headers[hi] == tbl.headers[hj]) {
+                    report core::make_error(
+                        core::ErrorKind::DuplicateKey,
+                        core::span_make(0, 0, 1, 1),
+                        tbl.headers[hj],
+                        "duplicate CSV header column: " + tbl.headers[hj],
+                    );
+                };
+                hj = hj + 1;
+            };
+            hi = hi + 1;
+        };
+    };
 
     var[mut] ri: int = 0;
     while (ri < rn) {
@@ -269,11 +289,13 @@ pro[exp] parse_doc(text: str, opts[bor]: CsvOpts): core::Doc / core::DataError =
                     k = "column_" + std::fmt::int_to_str(fi);
                 };
                 var sp: core::Span = tbl.rows[ri].spans[fi];
+                core::charge_node([mut, bor]budget, sp, k, .len(tbl.rows[ri].fields[fi]) + .len(k)) || report;
                 var vid: int = core::push_str([mut, bor]doc, tbl.rows[ri].fields[fi], sp, track);
                 var pr: core::Pair = { key = k, key_span = sp, val = vid };
                 pairs.push([mov]pr);
                 fi = fi + 1;
             };
+            core::charge_node([mut, bor]budget, rspan, "", 0) || report;
             var oid: int = core::push_object([mut, bor]doc, [mov]pairs, rspan, track);
             row_ids.push(oid);
         } else {
@@ -281,15 +303,19 @@ pro[exp] parse_doc(text: str, opts[bor]: CsvOpts): core::Doc / core::DataError =
             var[mut] fi: int = 0;
             while (fi < fc) {
                 var sp: core::Span = tbl.rows[ri].spans[fi];
+                core::charge_node([mut, bor]budget, sp, "", .len(tbl.rows[ri].fields[fi])) || report;
                 var vid: int = core::push_str([mut, bor]doc, tbl.rows[ri].fields[fi], sp, track);
                 items.push(vid);
                 fi = fi + 1;
             };
+            core::charge_node([mut, bor]budget, rspan, "", 0) || report;
             var aid: int = core::push_array([mut, bor]doc, [mov]items, rspan, track);
             row_ids.push(aid);
         };
         ri = ri + 1;
     };
-    doc.root = core::push_array([mut, bor]doc, [mov]row_ids, core::span_make(0, .len(text), 1, 1), track);
+    var root_sp: core::Span = core::span_make(0, .len(text), 1, 1);
+    core::charge_node([mut, bor]budget, root_sp, "", 0) || report;
+    doc.root = core::push_array([mut, bor]doc, [mov]row_ids, root_sp, track);
     return doc;
 };

@@ -111,6 +111,31 @@ pro test_core_arena_and_accessors(): int = {
     d_obj.root = libdata::core::add_object([mut, bor]d_obj, {}, sp0);
     bad = bad + expect_core("core: empty [] != empty {}", not libdata::core::doc_eq([bor]d_arr, d_arr.root, [bor]d_obj, d_obj.root));
 
+    // object_remove deletes all matching duplicate entries cleanly; doc_eq distinguishes duplicates.
+    var[mut] dup_a: libdata::core::Doc = libdata::core::doc_new();
+    var da1: int = libdata::core::add_int([mut, bor]dup_a, 1, sp0);
+    var da2: int = libdata::core::add_int([mut, bor]dup_a, 1, sp0);
+    var[mut] pairs_a: vec[libdata::core::Pair] = {};
+    var pa1: libdata::core::Pair = { key = "k", key_span = sp0, val = da1 };
+    var pa2: libdata::core::Pair = { key = "k", key_span = sp0, val = da2 };
+    pairs_a.push([mov]pa1);
+    pairs_a.push([mov]pa2);
+    dup_a.root = libdata::core::add_object([mut, bor]dup_a, [mov]pairs_a, sp0);
+
+    var[mut] dup_b: libdata::core::Doc = libdata::core::doc_new();
+    var db1: int = libdata::core::add_int([mut, bor]dup_b, 1, sp0);
+    var db2: int = libdata::core::add_int([mut, bor]dup_b, 1, sp0);
+    var[mut] pairs_b: vec[libdata::core::Pair] = {};
+    var pb1: libdata::core::Pair = { key = "k", key_span = sp0, val = db1 };
+    var pb2: libdata::core::Pair = { key = "other", key_span = sp0, val = db2 };
+    pairs_b.push([mov]pb1);
+    pairs_b.push([mov]pb2);
+    dup_b.root = libdata::core::add_object([mut, bor]dup_b, [mov]pairs_b, sp0);
+
+    bad = bad + expect_core("core: doc_eq rejects duplicate-key false positive", not libdata::core::doc_eq([bor]dup_a, dup_a.root, [bor]dup_b, dup_b.root));
+    var dup_removed: bol = libdata::core::object_remove([mut, bor]dup_a, dup_a.root, "k") || on(_e) { return bad + 1; };
+    bad = bad + expect_core("core: object_remove deletes all duplicate pairs", dup_removed and libdata::core::len_of([bor]dup_a, dup_a.root) == 0);
+
     // object_remove deletes key cleanly.
     var removed: bol = libdata::core::object_remove([mut, bor]doc, n_obj, "flag") || on(_e) { return bad + 1; };
     bad = bad + expect_core("core: object_remove", removed and not libdata::core::has_key([bor]doc, n_obj, "flag"));
@@ -174,6 +199,15 @@ pro test_core_utf8_and_surrogates(): int = {
         "core: utf16_cmp puts U+10000 before U+E000",
         libdata::core::utf16_cmp(s_u10000, s_ue000) < 0 and libdata::core::str_cmp_bytes(s_u10000, s_ue000) > 0,
     );
+
+    // line_col_at counts UTF-8 code points rather than raw bytes.
+    var[mut] lc_bytes: vec[u8] = {};
+    lc_bytes.push(libdata::core::to_u8(97));
+    var _lc1: bol = libdata::core::encode_utf8_cp([mut, bor]lc_bytes, 233);
+    var _lc2: bol = libdata::core::encode_utf8_cp([mut, bor]lc_bytes, 128512);
+    lc_bytes.push(libdata::core::to_u8(120));
+    var lc_sp: libdata::core::Span = libdata::core::line_col_at([bor]lc_bytes, 7);
+    bad = bad + expect_core("core: line_col_at counts UTF-8 code points", lc_sp.line == 1 and lc_sp.col == 4);
 
     return bad;
 };
@@ -248,6 +282,25 @@ pro test_core_numbers(): int = {
     bad = bad + expect_core("core: JCS 1e-6 -> 0.000001", libdata::core::fmt_float_jcs(0.000001) == "0.000001");
     bad = bad + expect_core("core: JCS 1e-7 -> 1e-7", libdata::core::fmt_float_jcs(0.0000001) == "1e-7");
     bad = bad + expect_core("core: JCS 5e-324 -> 5e-324", libdata::core::fmt_float_jcs(sub_min) == "5e-324");
+
+    // Non-finite guards in fmt_float_jcs and split_dec_exp.
+    bad = bad + expect_core(
+        "core: JCS non-finite guards",
+        libdata::core::fmt_float_jcs(libdata::core::pos_inf()) == "Infinity" and
+        libdata::core::fmt_float_jcs(libdata::core::neg_inf()) == "-Infinity" and
+        libdata::core::fmt_float_jcs(libdata::core::canonical_nan()) == "NaN",
+    );
+
+    // RFC 8785 §3.2.2.3 & Appendix B shortest-representation vectors.
+    bad = bad + expect_core("core: JCS 333333333.33333329 -> 333333333.3333333", libdata::core::fmt_float_jcs(.parse_flt("333333333.33333329", 0.0)) == "333333333.3333333");
+    bad = bad + expect_core("core: JCS 1e30 -> 1e+30", libdata::core::fmt_float_jcs(.parse_flt("1e30", 0.0)) == "1e+30");
+    bad = bad + expect_core("core: JCS 4.50 -> 4.5", libdata::core::fmt_float_jcs(4.50) == "4.5");
+    bad = bad + expect_core("core: JCS 2e-3 -> 0.002", libdata::core::fmt_float_jcs(0.002) == "0.002");
+    bad = bad + expect_core("core: JCS 1e-27 -> 1e-27", libdata::core::fmt_float_jcs(.parse_flt("1e-27", 0.0)) == "1e-27");
+    bad = bad + expect_core("core: JCS 1e23 -> 1e+23", libdata::core::fmt_float_jcs(.parse_flt("1e23", 0.0)) == "1e+23");
+    bad = bad + expect_core("core: JCS 9007199254740992 -> 9007199254740992", libdata::core::fmt_float_jcs(9007199254740992.0) == "9007199254740992");
+    bad = bad + expect_core("core: JCS DBL_MAX -> 1.7976931348623157e+308", libdata::core::fmt_float_jcs(flt_max) == "1.7976931348623157e+308");
+    bad = bad + expect_core("core: JCS DBL_MIN -> 2.2250738585072014e-308", libdata::core::fmt_float_jcs(norm_min) == "2.2250738585072014e-308");
 
     return bad;
 };
@@ -376,16 +429,23 @@ pro test_core_canonical_and_limits(): int = {
     };
     bad = bad + expect_core("core: budget max_alias_expansions enforced", hit_alias);
 
-    // Verify canonical limits enforcement.
-    var[mut] tiny_lim: libdata::core::Limits = libdata::core::limits_default();
-    tiny_lim.max_nodes = 3;
-    var[mut] hit_node_lim: bol = false;
-    var _rej: libdata::core::Doc = libdata::core::from_canonical_bytes([bor]encoded, [bor]tiny_lim) || on(e) {
-        when(e.kind) { is(libdata::core::ErrorKind::LimitNodes) { hit_node_lim = true; } * {} };
-        return bad + expect_core("core: canonical max_nodes enforced", hit_node_lim);
+    // Verify canonical decoder rejects duplicate keys in object payloads.
+    var dup_canon: vec[u8] = .str_bytes("ms1:ans1:ane");
+    var[mut] canon_dup_rej: bol = false;
+    var _dup_res: libdata::core::Doc = libdata::core::from_canonical_bytes([bor]dup_canon, [bor]lim) || on(e) {
+        when(e.kind) { is(libdata::core::ErrorKind::DuplicateKey) { canon_dup_rej = true; } * {} };
+        bad = bad + expect_core("core: canonical rejects duplicate keys", canon_dup_rej);
+        // Verify canonical limits enforcement.
+        var[mut] tiny_lim: libdata::core::Limits = libdata::core::limits_default();
+        tiny_lim.max_nodes = 3;
+        var[mut] hit_node_lim: bol = false;
+        var _rej: libdata::core::Doc = libdata::core::from_canonical_bytes([bor]encoded, [bor]tiny_lim) || on(e2) {
+            when(e2.kind) { is(libdata::core::ErrorKind::LimitNodes) { hit_node_lim = true; } * {} };
+            return bad + expect_core("core: canonical max_nodes enforced", hit_node_lim);
+        };
+        return bad + 1;
     };
-    bad = bad + expect_core("core: canonical max_nodes enforced", hit_node_lim);
-    return bad;
+    return bad + 1;
 };
 
 pro test_core_all(): int = {

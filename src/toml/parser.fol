@@ -681,7 +681,7 @@ pro parse_toml_value(
         p.pos = p.pos + 1;
         p.col = p.col + 1;
         var[mut] local_ta: TomlArena = arena_new();
-        var local_root: int = arena_new_table([mut, bor]local_ta, true, false, false, sp0);
+        var local_root: int = arena_new_table([mut, bor]local_ta, true, false, false, depth, sp0);
         skip_ws(src, p);
         if (tpos_peek(src, [bor]p) == 125) {
             p.pos = p.pos + 1;
@@ -763,7 +763,7 @@ pro[exp] parse_with(text: str, opts[bor]: TomlOpts): core::Doc / core::DataError
     var[mut] doc: core::Doc = core::doc_new();
     var[mut] ta: TomlArena = arena_new();
     var root_sp: core::Span = core::span_make(start_pos, n, 1, 1);
-    var root_tid: int = arena_new_table([mut, bor]ta, true, false, false, root_sp);
+    var root_tid: int = arena_new_table([mut, bor]ta, true, false, false, 0, root_sp);
     var[mut] cur_tid: int = root_tid;
 
     while (true) {

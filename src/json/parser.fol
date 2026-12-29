@@ -229,9 +229,25 @@ pro parse_string_tok(src[bor]: vec[u8], p[mut, bor]: JsonPos, opts[bor]: JsonOpt
                 } else {
                     var _ok: bol = core::encode_utf8_cp([mut, bor]out, cp);
                 };
-            } else if (opts.allow_multiline_str and (e == 10 or e == 13)) {
+            } else if (e == 10 or e == 13) {
+                if (not opts.allow_multiline_str) {
+                    report core::make_error(
+                        core::ErrorKind::InvalidEscape,
+                        core::span_make(esc_start, p.pos + 1, esc_l, esc_c),
+                        "",
+                        "escaped line terminator not permitted",
+                    );
+                };
                 var _nl: int = pos_bump(src, p);
-            } else if (opts.allow_multiline_str and e == 226 and p.pos + 2 < n and core::u8_to_int(src[p.pos + 1]) == 128 and (core::u8_to_int(src[p.pos + 2]) == 168 or core::u8_to_int(src[p.pos + 2]) == 169)) {
+            } else if (e == 226 and p.pos + 2 < n and core::u8_to_int(src[p.pos + 1]) == 128 and (core::u8_to_int(src[p.pos + 2]) == 168 or core::u8_to_int(src[p.pos + 2]) == 169)) {
+                if (not opts.allow_multiline_str) {
+                    report core::make_error(
+                        core::ErrorKind::InvalidEscape,
+                        core::span_make(esc_start, p.pos + 3, esc_l, esc_c),
+                        "",
+                        "escaped Unicode line terminator not permitted",
+                    );
+                };
                 p.pos = p.pos + 3;
                 p.line = p.line + 1;
                 p.col = 1;
@@ -308,6 +324,29 @@ fun is_ident_cont_byte(b: int): bol = {
     return is_ident_start_byte(b) or (b >= 48 and b <= 57);
 };
 
+fun is_json5_utf8_ws_at(src[bor]: vec[u8], pos: int): bol = {
+    var n: int = .len(src);
+    if (pos >= n) { return false; };
+    var b: int = core::u8_to_int(src[pos]);
+    if (b == 194 and pos + 1 < n and core::u8_to_int(src[pos + 1]) == 160) { return true; };
+    if (b == 239 and pos + 2 < n and core::u8_to_int(src[pos + 1]) == 187 and core::u8_to_int(src[pos + 2]) == 191) { return true; };
+    if (b == 226 and pos + 2 < n and core::u8_to_int(src[pos + 1]) == 128) {
+        var b2: int = core::u8_to_int(src[pos + 2]);
+        if (b2 == 168 or b2 == 169) { return true; };
+    };
+    return false;
+};
+
+fun is_ident_cp(cp: int, first: bol): bol = {
+    if (cp < 0 or core::is_surrogate(cp)) { return false; };
+    if (cp < 128) {
+        if (first) { return is_ident_start_byte(cp); };
+        return is_ident_cont_byte(cp);
+    };
+    if (cp == 160 or cp == 65279 or cp == 8232 or cp == 8233) { return false; };
+    return true;
+};
+
 // Parse JSON5 unquoted ECMAScript identifier object key.
 pro parse_ident_key_tok(src[bor]: vec[u8], p[mut, bor]: JsonPos): ParsedStr / core::DataError = {
     var start: int = p.pos;
@@ -323,9 +362,14 @@ pro parse_ident_key_tok(src[bor]: vec[u8], p[mut, bor]: JsonPos): ParsedStr / co
             if (cp < 0 or core::is_surrogate(cp)) {
                 report core::make_error(core::ErrorKind::InvalidUnicode, pos_here(src, [bor]p), "", "invalid unicode escape in identifier key");
             };
+            if (not is_ident_cp(cp, first)) {
+                report core::make_error(core::ErrorKind::Syntax, pos_here(src, [bor]p), "", "unicode escape is not a valid identifier character");
+            };
             advance_ascii(p, 6);
             var _ok: bol = core::encode_utf8_cp([mut, bor]out, cp);
             first = false;
+        } else if (is_json5_utf8_ws_at(src, p.pos)) {
+            break;
         } else if ((first and is_ident_start_byte(b)) or (not first and is_ident_cont_byte(b))) {
             out.push(src[p.pos]);
             p.pos = p.pos + 1;

@@ -1,9 +1,22 @@
 // RFC 4180 minimal-quoting CSV/TSV row, table, and DOM writer.
 
-fun csv_field_needs_quote(s: str, delim: int, quote: int): bol = {
+fun csv_field_needs_quote(s: str, opts[bor]: CsvOpts): bol = {
+    var quote: int = core::u8_to_int(opts.quote);
     if (quote == 0) { return false; };
+    var delim: int = core::u8_to_int(opts.delimiter);
+    var comment: int = core::u8_to_int(opts.comment);
     var b: vec[u8] = .str_bytes(s);
     var n: int = .len(b);
+    if (n > 0) {
+        var first: int = core::u8_to_int(b[0]);
+        var last: int = core::u8_to_int(b[n - 1]);
+        if (comment != 0 and first == comment) {
+            return true;
+        };
+        if (opts.trim_ws and (is_csv_trim_ws(first, delim) or is_csv_trim_ws(last, delim))) {
+            return true;
+        };
+    };
     var[mut] i: int = 0;
     while (i < n) {
         var c: int = core::u8_to_int(b[i]);
@@ -16,14 +29,13 @@ fun csv_field_needs_quote(s: str, delim: int, quote: int): bol = {
 };
 
 pro[exp] write_row(fields[bor]: vec[str], opts[bor]: CsvOpts, out[mut, bor]: vec[u8]): non = {
-    var delim: int = core::u8_to_int(opts.delimiter);
     var quote: int = core::u8_to_int(opts.quote);
     var n: int = .len(fields);
     var[mut] i: int = 0;
     while (i < n) {
         if (i > 0) { out.push(opts.delimiter); };
         var f: str = fields[i];
-        if (csv_field_needs_quote(f, delim, quote)) {
+        if (csv_field_needs_quote(f, opts)) {
             out.push(opts.quote);
             var fb: vec[u8] = .str_bytes(f);
             var fn: int = .len(fb);

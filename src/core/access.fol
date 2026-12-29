@@ -166,9 +166,34 @@ fun[exp] get_object(doc[bor]: Doc, obj_id: int, key: str): opt[vec[Pair]] = {
     return as_object(doc, get_key(doc, obj_id, key));
 };
 
-// Structural equality between two document subtrees, order-independent on object keys.
-fun[exp] doc_eq(a[bor]: Doc, aid: int, b[bor]: Doc, bid: int): bol = {
-    if (aid < 0 or aid >= .len(a.nodes) or bid < 0 or bid >= .len(b.nodes)) {
+fun obj_key_count(doc[bor]: Doc, oid: int, key: str): int = {
+    var n: int = .len(doc.nodes[oid].pairs);
+    var[mut] cnt: int = 0;
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (doc.nodes[oid].pairs[i].key == key) { cnt = cnt + 1; };
+        i = i + 1;
+    };
+    return cnt;
+};
+
+fun obj_key_nth(doc[bor]: Doc, oid: int, key: str, nth: int): int = {
+    var n: int = .len(doc.nodes[oid].pairs);
+    var[mut] seen: int = 0;
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (doc.nodes[oid].pairs[i].key == key) {
+            if (seen == nth) { return doc.nodes[oid].pairs[i].val; };
+            seen = seen + 1;
+        };
+        i = i + 1;
+    };
+    return none_id();
+};
+
+// Depth-bounded structural equality between two subtrees (order-independent on keys, safe with duplicate keys).
+fun doc_eq_depth(a[bor]: Doc, aid: int, b[bor]: Doc, bid: int, depth: int): bol = {
+    if (depth >= 1024 or aid < 0 or aid >= .len(a.nodes) or bid < 0 or bid >= .len(b.nodes)) {
         return false;
     };
     var ka: int = a.nodes[aid].kind;
@@ -210,7 +235,7 @@ fun[exp] doc_eq(a[bor]: Doc, aid: int, b[bor]: Doc, bid: int): bol = {
             if (na != .len(b.nodes[bid].items)) { return false; };
             var[mut] i: int = 0;
             while (i < na) {
-                if (not doc_eq(a, a.nodes[aid].items[i], b, b.nodes[bid].items[i])) {
+                if (not doc_eq_depth(a, a.nodes[aid].items[i], b, b.nodes[bid].items[i], depth + 1)) {
                     return false;
                 };
                 i = i + 1;
@@ -223,9 +248,18 @@ fun[exp] doc_eq(a[bor]: Doc, aid: int, b[bor]: Doc, bid: int): bol = {
             var[mut] i: int = 0;
             while (i < na) {
                 var k: str = a.nodes[aid].pairs[i].key;
-                var bv: int = get_key(b, bid, k);
+                var ca: int = obj_key_count(a, aid, k);
+                var cb: int = obj_key_count(b, bid, k);
+                if (ca != cb) { return false; };
+                var[mut] nth: int = 0;
+                var[mut] prev: int = 0;
+                while (prev < i) {
+                    if (a.nodes[aid].pairs[prev].key == k) { nth = nth + 1; };
+                    prev = prev + 1;
+                };
+                var bv: int = obj_key_nth(b, bid, k, nth);
                 if (bv < 0) { return false; };
-                if (not doc_eq(a, a.nodes[aid].pairs[i].val, b, bv)) {
+                if (not doc_eq_depth(a, a.nodes[aid].pairs[i].val, b, bv, depth + 1)) {
                     return false;
                 };
                 i = i + 1;
@@ -235,4 +269,8 @@ fun[exp] doc_eq(a[bor]: Doc, aid: int, b[bor]: Doc, bid: int): bol = {
         * { return false; }
     };
     return false;
+};
+
+fun[exp] doc_eq(a[bor]: Doc, aid: int, b[bor]: Doc, bid: int): bol = {
+    return doc_eq_depth(a, aid, b, bid, 0);
 };

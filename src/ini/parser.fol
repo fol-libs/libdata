@@ -315,6 +315,7 @@ pro[exp] parse_with(text: str, opts[bor]: IniOpts): core::Doc / core::DataError 
             li = li + 1;
         } else {
             // Key = value (or key : value) assignment.
+            var key_indent: int = tlo - ln.start;
             if (not in_section and not opts.allow_root_keys) {
                 report core::make_error(
                     core::ErrorKind::Syntax,
@@ -379,13 +380,17 @@ pro[exp] parse_with(text: str, opts[bor]: IniOpts): core::Doc / core::DataError 
                     li = li + 1;
                 };
 
-                // Indented continuation lines.
+                // Indented continuation lines (must be strictly more indented than the key line).
                 while (opts.allow_multiline and li < lcount) {
                     var nln: IniLine = lines[li];
                     if (nln.start >= nln.end or not is_ini_ws(core::u8_to_int(src[nln.start]))) {
                         break;
                     };
                     var nlo: int = trim_range_left([bor]src, nln.start, nln.end);
+                    var next_indent: int = nlo - nln.start;
+                    if (next_indent <= key_indent) {
+                        break;
+                    };
                     if (nlo >= nln.end or is_ini_comment_char(core::u8_to_int(src[nlo]), opts) or core::u8_to_int(src[nlo]) == 91) {
                         break;
                     };

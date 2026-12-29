@@ -154,13 +154,66 @@ pro test_json5_features(): int = {
     bad = bad + expect_json("json5: Infinity / -Infinity / NaN", inf_ok and ninf_ok and nan_ok);
     bad = bad + expect_json("json5: multiline string + \\x41", ml_ok and hx_ok);
 
-    // JSON5 rejects emitting Infinity/NaN to standard JSON.
-    var[mut] unsup: bol = false;
-    var _s: str = libdata::json::format([bor]d, d.root) || on(e) {
-        unsup = libdata::core::error_kind_name(e.kind) == "unsupported_in_format";
-        return bad + expect_json("json: format rejects Inf/NaN with UnsupportedInFormat", unsup);
+    // JSON5 unquoted key stops at UTF-8 NBSP (U+00A0) and LS (U+2028).
+    var[mut] nbsp_src_b: vec[u8] = {};
+    libdata::core::bytes_push_str([mut, bor]nbsp_src_b, "{a");
+    nbsp_src_b.push(libdata::core::to_u8(194));
+    nbsp_src_b.push(libdata::core::to_u8(160));
+    libdata::core::bytes_push_str([mut, bor]nbsp_src_b, ":1,b");
+    nbsp_src_b.push(libdata::core::to_u8(226));
+    nbsp_src_b.push(libdata::core::to_u8(128));
+    nbsp_src_b.push(libdata::core::to_u8(168));
+    libdata::core::bytes_push_str([mut, bor]nbsp_src_b, ":2,\\u0041\\u0030:3}");
+    var nbsp_doc: libdata::core::Doc = libdata::json::parse_with(.str_from_bytes([mov]nbsp_src_b), [bor]j5_opts) || on(_e) { return bad + 1; };
+    bad = bad + expect_json(
+        "json5: unquoted keys stop at UTF-8 NBSP/LS and accept valid \\uXXXX",
+        libdata::core::has_key([bor]nbsp_doc, nbsp_doc.root, "a") and
+        libdata::core::has_key([bor]nbsp_doc, nbsp_doc.root, "b") and
+        libdata::core::has_key([bor]nbsp_doc, nbsp_doc.root, "A0"),
+    );
+
+    // allow_multiline_str=false with allow_single_quotes=true rejects \<LF> with InvalidEscape.
+    var[mut] no_ml_opts: libdata::json::JsonOpts = libdata::json::opts_strict();
+    no_ml_opts.allow_single_quotes = true;
+    no_ml_opts.allow_multiline_str = false;
+    var[mut] ml_rej: bol = false;
+    var _mlr: libdata::core::Doc = libdata::json::parse_with("'a\\\nb'", [bor]no_ml_opts) || on(e) {
+        ml_rej = libdata::core::error_kind_name(e.kind) == "invalid_escape";
+        bad = bad + expect_json("json5: allow_multiline_str=false rejects \\LF with InvalidEscape", ml_rej);
+        // JSON5 rejects emitting Infinity/NaN to standard JSON.
+        var[mut] unsup: bol = false;
+        var _s: str = libdata::json::format([bor]d, d.root) || on(e2) {
+            unsup = libdata::core::error_kind_name(e2.kind) == "unsupported_in_format";
+            return bad + expect_json("json: format rejects Inf/NaN with UnsupportedInFormat", unsup);
+        };
+        return bad + 1;
     };
     return bad + 1;
+};
+
+pro json_with_rejects_kind(text: str, opts[bor]: libdata::json::JsonOpts, expected_name: str): bol = {
+    var _d: libdata::core::Doc = libdata::json::parse_with(text, opts) || on(e) {
+        return libdata::core::error_kind_name(e.kind) == expected_name;
+    };
+    return false;
+};
+
+pro test_json5_edge_rejections(): int = {
+    var[mut] bad: int = 0;
+    var j5_opts: libdata::json::JsonOpts = libdata::json::opts_json5();
+    bad = bad + expect_json("json5: unquoted key rejects \\u0020", json_with_rejects_kind("{a\\u0020b: 1}", [bor]j5_opts, "syntax"));
+    bad = bad + expect_json("json5: unquoted key rejects leading \\u0030", json_with_rejects_kind("{\\u0030a: 1}", [bor]j5_opts, "syntax"));
+    var[mut] no_ml: libdata::json::JsonOpts = libdata::json::opts_strict();
+    no_ml.allow_single_quotes = true;
+    no_ml.allow_multiline_str = false;
+    var[mut] ls_str_b: vec[u8] = {};
+    libdata::core::bytes_push_str([mut, bor]ls_str_b, "'a\\");
+    ls_str_b.push(libdata::core::to_u8(226));
+    ls_str_b.push(libdata::core::to_u8(128));
+    ls_str_b.push(libdata::core::to_u8(168));
+    libdata::core::bytes_push_str([mut, bor]ls_str_b, "b'");
+    bad = bad + expect_json("json5: allow_multiline_str=false rejects \\U+2028", json_with_rejects_kind(.str_from_bytes([mov]ls_str_b), [bor]no_ml, "invalid_escape"));
+    return bad;
 };
 
 pro test_json_dups_spans_and_jcs(): int = {
@@ -309,12 +362,63 @@ pro test_json_streaming_and_limits(): int = {
     return bad + 1;
 };
 
+pro test_json_reader_dialects_and_spans(): int = {
+    var[mut] bad: int = 0;
+
+    // JsonReader with JSONC comments + trailing commas + BOM.
+    var[mut] jc_b: vec[u8] = {};
+    jc_b.push(libdata::core::to_u8(239));
+    jc_b.push(libdata::core::to_u8(187));
+    jc_b.push(libdata::core::to_u8(191));
+    libdata::core::bytes_push_str([mut, bor]jc_b, "// lead\n[1, /* mid */ 2,]");
+    var[mut] r_jc: libdata::json::JsonReader = libdata::json::reader_new(.str_from_bytes([mov]jc_b), libdata::json::opts_jsonc());
+    var jce0: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]r_jc) || on(_e) { return bad + 1; };
+    libdata::json::skip_value([mut, bor]r_jc) || on(_e) { return bad + 1; };
+    var jce2: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]r_jc) || on(_e) { return bad + 1; };
+    var jce3: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]r_jc) || on(_e) { return bad + 1; };
+    var jce4: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]r_jc) || on(_e) { return bad + 1; };
+    var[mut] jc_stream_ok: bol = true;
+    when(jce0.event) { is(libdata::json::JsonEvent::StartArray) {} * { jc_stream_ok = false; } };
+    when(jce2.event) { is(libdata::json::JsonEvent::Int(v)) { if (v != 2) { jc_stream_ok = false; }; } * { jc_stream_ok = false; } };
+    when(jce3.event) { is(libdata::json::JsonEvent::EndArray) {} * { jc_stream_ok = false; } };
+    when(jce4.event) { is(libdata::json::JsonEvent::Eof) {} * { jc_stream_ok = false; } };
+    bad = bad + expect_json("json stream: JSONC BOM + comments + trailing comma + scalar skip_value", jc_stream_ok);
+
+    // JsonReader with JSON5 unquoted keys, single quotes, hex integer, and nested array skip_value.
+    var[mut] r_j5: libdata::json::JsonReader = libdata::json::reader_new("{arr: [1, [2, 3]], key: 'ok', hex: 0x2A,}", libdata::json::opts_json5());
+    var _j5s: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]r_j5) || on(_e) { return bad + 1; };
+    var _j5k1: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]r_j5) || on(_e) { return bad + 1; };
+    libdata::json::skip_value([mut, bor]r_j5) || on(_e) { return bad + 1; };
+    var j5k2: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]r_j5) || on(_e) { return bad + 1; };
+    var j5v2: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]r_j5) || on(_e) { return bad + 1; };
+    var j5k3: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]r_j5) || on(_e) { return bad + 1; };
+    var j5v3: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]r_j5) || on(_e) { return bad + 1; };
+    var[mut] j5_stream_ok: bol = true;
+    when(j5k2.event) { is(libdata::json::JsonEvent::Key(k)) { if (k != "key") { j5_stream_ok = false; }; } * { j5_stream_ok = false; } };
+    when(j5v2.event) { is(libdata::json::JsonEvent::Str(s)) { if (s != "ok") { j5_stream_ok = false; }; } * { j5_stream_ok = false; } };
+    when(j5k3.event) { is(libdata::json::JsonEvent::Key(k)) { if (k != "hex") { j5_stream_ok = false; }; } * { j5_stream_ok = false; } };
+    when(j5v3.event) { is(libdata::json::JsonEvent::Int(v)) { if (v != 42) { j5_stream_ok = false; }; } * { j5_stream_ok = false; } };
+    bad = bad + expect_json("json stream: JSON5 unquoted keys + single quotes + hex + array skip_value", j5_stream_ok);
+
+    // JsonReader error span on line 2 col 3.
+    var[mut] r_err: libdata::json::JsonReader = libdata::json::reader_new("[\n  @]", libdata::json::opts_strict());
+    var _re0: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]r_err) || on(_e) { return bad + 1; };
+    var[mut] span_err_ok: bol = false;
+    var _re1: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]r_err) || on(e) {
+        span_err_ok = libdata::core::error_kind_name(e.kind) == "syntax" and e.span.line == 2 and e.span.col == 3;
+        return bad + expect_json("json stream: exact error line/col span", span_err_ok);
+    };
+    return bad + 1;
+};
+
 pro test_json_all(): int = {
     var[mut] bad: int = 0;
     bad = bad + test_json_rfc8259_vectors();
     bad = bad + test_json_jsonc_and_json5();
     bad = bad + test_json5_features();
+    bad = bad + test_json5_edge_rejections();
     bad = bad + test_json_dups_spans_and_jcs();
     bad = bad + test_json_streaming_and_limits();
+    bad = bad + test_json_reader_dialects_and_spans();
     return bad;
 };

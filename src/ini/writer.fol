@@ -102,6 +102,14 @@ pro write_ini_entry(
     if (opts.space_around_eq) { eq = " = "; };
     if (doc.nodes[val_id].kind == core::KIND_ARRAY) {
         var n: int = .len(doc.nodes[val_id].items);
+        if (n == 0) {
+            report core::make_error(
+                core::ErrorKind::UnsupportedInFormat,
+                core::span_of(doc, val_id),
+                key,
+                "INI cannot represent empty array",
+            );
+        };
         var[mut] i: int = 0;
         while (i < n) {
             core::bytes_push_str(out, key);

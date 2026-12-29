@@ -132,7 +132,18 @@ pro test_toml_tables_and_invalid_matrix(): int = {
     bad = bad + expect_toml("toml invalid: duplicate table", toml_rejects_kind("[a]\nx = 1\n[a]\ny = 2\n", "duplicate_key"));
     bad = bad + expect_toml("toml invalid: reopen dotted table as [a]", toml_rejects_kind("a.b = 1\n[a]\nc = 2\n", "duplicate_key"));
     bad = bad + expect_toml("toml invalid: extend explicit [a.b] via dotted key in [a]", toml_rejects_kind("[a.b]\nx = 1\n[a]\nb.y = 2\n", "duplicate_key"));
-    bad = bad + expect_toml("toml invalid: extend implicit super-table via dotted key", toml_rejects_kind("[a.b.c]\nx = 1\n[a]\nb.y = 2\n", "duplicate_key"));
+    bad = bad + expect_toml("toml invalid: reopen dotted-extended implicit super-table as [a.b]", toml_rejects_kind("[a.b.c]\nx = 1\n[a]\nb.y = 2\n[a.b]\nz = 3\n", "duplicate_key"));
+
+    // Valid TOML 1.0: extend implicit super-table via dotted key in parent table.
+    var imp_doc: libdata::core::Doc = libdata::toml::parse("[a.b.c]\nx = 1\n[a]\nb.y = 2\n") || on(_e) { return bad + 1; };
+    var imp_a: int = libdata::core::get_key([bor]imp_doc, imp_doc.root, "a");
+    var imp_b: int = libdata::core::get_key([bor]imp_doc, imp_a, "b");
+    var imp_c: int = libdata::core::get_key([bor]imp_doc, imp_b, "c");
+    var[mut] imp_x: int = 0;
+    when(libdata::core::get_int([bor]imp_doc, imp_c, "x")) { on(v) { imp_x = v; } * {} };
+    var[mut] imp_y: int = 0;
+    when(libdata::core::get_int([bor]imp_doc, imp_b, "y")) { on(v) { imp_y = v; } * {} };
+    bad = bad + expect_toml("toml valid: extend implicit super-table via dotted key", imp_x == 1 and imp_y == 2);
     bad = bad + expect_toml("toml invalid: inline table immutable via dotted key", toml_rejects_kind("a = { b = 1 }\na.c = 2\n", "duplicate_key"));
     bad = bad + expect_toml("toml invalid: inline table immutable via [table]", toml_rejects_kind("a = { b = 1 }\n[a]\nc = 2\n", "duplicate_key"));
     bad = bad + expect_toml("toml invalid: inline table trailing comma", not toml_accepts("a = { b = 1, }\n"));
@@ -148,8 +159,43 @@ pro test_toml_tables_and_invalid_matrix(): int = {
     bad = bad + expect_toml("toml invalid: float missing frac 1.", toml_rejects_kind("a = 1.\n", "invalid_number"));
     bad = bad + expect_toml("toml invalid: i64 overflow", toml_rejects_kind("a = 9223372036854775808\n", "invalid_number"));
     bad = bad + expect_toml("toml invalid: leap year 2023-02-29", toml_rejects_kind("d = 2023-02-29\n", "invalid_datetime"));
+    bad = bad + expect_toml("toml invalid: octal digit 0o8", toml_rejects_kind("a = 0o8\n", "invalid_number"));
+    bad = bad + expect_toml("toml invalid: binary digit 0b2", toml_rejects_kind("a = 0b2\n", "invalid_number"));
 
-    return bad;
+    // Empty keys, dotted quoted keys, and space-separated datetime inside array.
+    var ek1: libdata::core::Doc = libdata::toml::parse("\"\" = 1\n") || on(_e) { return bad + 1; };
+    var ek2: libdata::core::Doc = libdata::toml::parse("'' = 2\n\"a.b\".'c.d' = [1979-05-27 07:32:00]\n") || on(_e) { return bad + 1; };
+    var ab_id: int = libdata::core::get_key([bor]ek2, ek2.root, "a.b");
+    var cd_id: int = libdata::core::get_key([bor]ek2, ab_id, "c.d");
+    var dt_el: int = libdata::core::get_at([bor]ek2, cd_id, 0);
+    bad = bad + expect_toml(
+        "toml valid: empty keys + dotted quoted keys + datetime in array",
+        libdata::core::has_key([bor]ek1, ek1.root, "") and
+        libdata::core::has_key([bor]ek2, ek2.root, "") and
+        libdata::core::kind_of([bor]ek2, dt_el) == libdata::core::KIND_DATETIME,
+    );
+
+    // Dotted-key max_depth enforcement.
+    var[mut] d_opts: libdata::toml::TomlOpts = libdata::toml::opts_default();
+    d_opts.limits.max_depth = 2;
+    var[mut] dot_depth_rej: bol = false;
+    var _dd: libdata::core::Doc = libdata::toml::parse_with("a.b.c.d = 1\n", [bor]d_opts) || on(e) {
+        dot_depth_rej = libdata::core::error_kind_name(e.kind) == "limit_depth";
+        bad = bad + expect_toml("toml limits: dotted-key max_depth enforced", dot_depth_rej);
+        // Writer prefer_multiline and inline_max_keys options roundtrip.
+        var w_doc: libdata::core::Doc = libdata::toml::parse("note = \"line1\\nline2\"\n[small]\nx = 1\ny = 2\n") || on(_e2) { return bad + 1; };
+        var[mut] wf: libdata::toml::TomlFmtOpts = libdata::toml::fmt_default();
+        wf.prefer_multiline = true;
+        wf.inline_max_keys = 2;
+        var ws: str = libdata::toml::format_with([bor]w_doc, w_doc.root, [bor]wf) || on(_e3) { return bad + 1; };
+        var w_rep: libdata::core::Doc = libdata::toml::parse(ws) || on(_e4) { return bad + 1; };
+        bad = bad + expect_toml(
+            "toml writer: prefer_multiline + inline_max_keys roundtrip",
+            std::strn::find(ws, "\"\"\"") >= 0 and std::strn::find(ws, "{") >= 0 and libdata::core::doc_eq([bor]w_doc, w_doc.root, [bor]w_rep, w_rep.root),
+        );
+        return bad;
+    };
+    return bad + 1;
 };
 
 pro test_toml_libvine_config_and_spans(): int = {

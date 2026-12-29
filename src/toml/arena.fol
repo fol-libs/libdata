@@ -24,6 +24,7 @@ typ TomlTable: rec = {
     defined: bol,
     dotted: bol,
     from_header: bol,
+    depth: int,
     span: core::Span,
 };
 
@@ -40,6 +41,7 @@ pro arena_new_table(
     defined: bol,
     dotted: bol,
     from_header: bol,
+    depth: int,
     sp: core::Span,
 ): int = {
     var tid: int = .len(ta.tables);
@@ -48,6 +50,7 @@ pro arena_new_table(
         defined = defined,
         dotted = dotted,
         from_header = from_header,
+        depth = depth,
         span = sp,
     };
     ta.tables.push([mov]tbl);
@@ -85,10 +88,12 @@ pro arena_descend(
     limits[bor]: core::Limits,
     budget[mut, bor]: core::Budget,
 ): int / core::DataError = {
+    var next_depth: int = ta.tables[tid].depth + 1;
+    core::check_depth(limits, seg.span, seg.name, next_depth) || report;
     var idx: int = arena_find_entry([bor]ta, tid, seg.name);
     if (idx < 0) {
         core::charge_bytes(budget, seg.span, seg.name, .len(seg.name)) || report;
-        var child: int = arena_new_table(ta, false, is_dotted, not is_dotted, seg.span);
+        var child: int = arena_new_table(ta, false, is_dotted, not is_dotted, next_depth, seg.span);
         var ent: TomlEntry = {
             key = seg.name,
             key_span = seg.span,
@@ -109,7 +114,7 @@ pro arena_descend(
     if (ek == TENTRY_TABLE) {
         var child: int = ta.tables[tid].entries[idx].table_id;
         if (is_dotted) {
-            if (ta.tables[child].defined or ta.tables[child].from_header or not ta.tables[child].dotted) {
+            if (ta.tables[child].defined) {
                 report core::make_error(
                     core::ErrorKind::DuplicateKey,
                     seg.span,
@@ -117,6 +122,9 @@ pro arena_descend(
                     "dotted key cannot extend defined table '" + seg.name + "'",
                 );
             };
+            var[mut] ctbl: TomlTable = ta.tables[child];
+            ctbl.dotted = true;
+            ta.tables[child] = [mov]ctbl;
         };
         return child;
     };
@@ -152,10 +160,11 @@ pro arena_apply_header(
     };
     var last: TomlKeySeg = segs[kn - 1];
     var full_path: str = format_key_path(segs);
+    var leaf_depth: int = ta.tables[cur].depth + 1;
     var idx: int = arena_find_entry([bor]ta, cur, last.name);
     if (idx < 0) {
         core::charge_bytes(budget, last.span, full_path, .len(last.name)) || report;
-        var fresh: int = arena_new_table(ta, true, false, true, header_span);
+        var fresh: int = arena_new_table(ta, true, false, true, leaf_depth, header_span);
         var[mut] tbl: TomlTable = ta.tables[cur];
         if (is_aot) {
             var[mut] tids: vec[int] = {};
@@ -190,7 +199,7 @@ pro arena_apply_header(
 
     var ek: int = ta.tables[cur].entries[idx].kind;
     if (ek == TENTRY_AOT and is_aot) {
-        var fresh: int = arena_new_table(ta, true, false, true, header_span);
+        var fresh: int = arena_new_table(ta, true, false, true, leaf_depth, header_span);
         var[mut] tbl: TomlTable = ta.tables[cur];
         var[mut] ent: TomlEntry = tbl.entries[idx];
         ent.table_ids.push(fresh);

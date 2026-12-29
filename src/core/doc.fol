@@ -207,7 +207,7 @@ pro[exp] object_remove(doc[mut, bor]: Doc, obj_id: int, key: str): bol / DataErr
     var[mut] found: bol = false;
     var[mut] i: int = 0;
     while (i < n) {
-        if (nd.pairs[i].key == key and not found) {
+        if (nd.pairs[i].key == key) {
             found = true;
         } else {
             kept.push(nd.pairs[i]);
@@ -222,9 +222,9 @@ pro[exp] object_remove(doc[mut, bor]: Doc, obj_id: int, key: str): bol / DataErr
     return found;
 };
 
-// Deep-clone a subtree from src into dst, preserving spans and key_spans.
-pro[exp] clone_subtree(dst[mut, bor]: Doc, src[bor]: Doc, src_id: int): int = {
-    if (src_id < 0 or src_id >= .len(src.nodes)) { return none_id(); };
+// Deep-clone a subtree from src into dst with internal depth guard, preserving spans and key_spans.
+pro clone_subtree_depth(dst[mut, bor]: Doc, src[bor]: Doc, src_id: int, depth: int): int = {
+    if (depth >= 1024 or src_id < 0 or src_id >= .len(src.nodes)) { return none_id(); };
     var sp: Span = span_of(src, src_id);
     var track: bol = .len(src.spans) > 0 or .len(dst.spans) > 0;
     var k: int = src.nodes[src_id].kind;
@@ -248,7 +248,7 @@ pro[exp] clone_subtree(dst[mut, bor]: Doc, src[bor]: Doc, src_id: int): int = {
             var[mut] out_items: vec[int] = {};
             var[mut] i: int = 0;
             while (i < n) {
-                var cid: int = clone_subtree(dst, src, src.nodes[src_id].items[i]);
+                var cid: int = clone_subtree_depth(dst, src, src.nodes[src_id].items[i], depth + 1);
                 out_items.push(cid);
                 i = i + 1;
             };
@@ -260,7 +260,7 @@ pro[exp] clone_subtree(dst[mut, bor]: Doc, src[bor]: Doc, src_id: int): int = {
             var[mut] i: int = 0;
             while (i < n) {
                 var p: Pair = src.nodes[src_id].pairs[i];
-                var cv: int = clone_subtree(dst, src, p.val);
+                var cv: int = clone_subtree_depth(dst, src, p.val, depth + 1);
                 var np: Pair = { key = p.key, key_span = p.key_span, val = cv };
                 out_pairs.push([mov]np);
                 i = i + 1;
@@ -270,6 +270,10 @@ pro[exp] clone_subtree(dst[mut, bor]: Doc, src[bor]: Doc, src_id: int): int = {
         * { return none_id(); }
     };
     return none_id();
+};
+
+pro[exp] clone_subtree(dst[mut, bor]: Doc, src[bor]: Doc, src_id: int): int = {
+    return clone_subtree_depth(dst, src, src_id, 0);
 };
 
 // Budget-checked deep clone for bounded alias expansion and merge operations.

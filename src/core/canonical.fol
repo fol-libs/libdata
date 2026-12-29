@@ -56,8 +56,8 @@ pro[exp] sort_pairs_utf16(pairs[mut, bor]: vec[Pair]): non = {
     return;
 };
 
-pro sort_object_keys_inner(doc[mut, bor]: Doc, id: int, recursive: bol, jcs_order: bol): non = {
-    if (id < 0 or id >= .len(doc.nodes)) { return; };
+pro sort_object_keys_inner(doc[mut, bor]: Doc, id: int, recursive: bol, jcs_order: bol, depth: int): non = {
+    if (depth >= 1024 or id < 0 or id >= .len(doc.nodes)) { return; };
     var k: int = doc.nodes[id].kind;
     if (k == KIND_OBJECT) {
         var[mut] nd: Node = doc.nodes[id];
@@ -68,7 +68,7 @@ pro sort_object_keys_inner(doc[mut, bor]: Doc, id: int, recursive: bol, jcs_orde
             var[mut] i: int = 0;
             while (i < n) {
                 var child: int = doc.nodes[id].pairs[i].val;
-                sort_object_keys_inner(doc, child, true, jcs_order);
+                sort_object_keys_inner(doc, child, true, jcs_order, depth + 1);
                 i = i + 1;
             };
         };
@@ -79,7 +79,7 @@ pro sort_object_keys_inner(doc[mut, bor]: Doc, id: int, recursive: bol, jcs_orde
         var[mut] i: int = 0;
         while (i < n) {
             var child: int = doc.nodes[id].items[i];
-            sort_object_keys_inner(doc, child, true, jcs_order);
+            sort_object_keys_inner(doc, child, true, jcs_order, depth + 1);
             i = i + 1;
         };
     };
@@ -87,12 +87,12 @@ pro sort_object_keys_inner(doc[mut, bor]: Doc, id: int, recursive: bol, jcs_orde
 };
 
 pro[exp] sort_object_keys(doc[mut, bor]: Doc, id: int, recursive: bol): non = {
-    sort_object_keys_inner(doc, id, recursive, false);
+    sort_object_keys_inner(doc, id, recursive, false, 0);
     return;
 };
 
 pro[exp] sort_object_keys_jcs(doc[mut, bor]: Doc, id: int, recursive: bol): non = {
-    sort_object_keys_inner(doc, id, recursive, true);
+    sort_object_keys_inner(doc, id, recursive, true, 0);
     return;
 };
 
@@ -353,6 +353,13 @@ pro decode_canon_node(src[bor]: vec[u8], cur[mut, bor]: CanonCursor, doc[mut, bo
                     report make_error(ErrorKind::InvalidUtf8, sp0, "", "canonical key is not valid UTF-8");
                 };
                 var kstr: str = .str_from_bytes([mov]kb);
+                var[mut] di: int = 0;
+                while (di < .len(pairs)) {
+                    if (pairs[di].key == kstr) {
+                        report make_error(ErrorKind::DuplicateKey, sp0, kstr, "duplicate key in canonical object: " + kstr);
+                    };
+                    di = di + 1;
+                };
                 if (cur.pos >= .len(src) or u8_to_int(src[cur.pos]) == 101) {
                     report make_error(ErrorKind::UnexpectedEof, sp0, "", "canonical object key missing value");
                 };

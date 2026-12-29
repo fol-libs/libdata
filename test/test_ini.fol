@@ -116,9 +116,82 @@ pro test_ini_options_and_dup_policies(): int = {
     return bad + 1;
 };
 
+pro test_ini_gitconfig_and_option_matrix(): int = {
+    var[mut] bad: int = 0;
+
+    // .gitconfig-style tab- and space-indented keys + deeper-indented continuation.
+    var gc: str =
+    "[user]\n" +
+    "\tname = Alice\n" +
+    "\temail = a@b.c\n" +
+    "\tdesc = line1\n" +
+    "\t\tline2\n" +
+    "[core]\n" +
+    "  editor = nvim\n" +
+    "  pager = less\n";
+    var gdoc: libdata::core::Doc = libdata::ini::parse(gc) || on(_e) { return bad + 1; };
+    var usr: int = libdata::core::get_key([bor]gdoc, gdoc.root, "user");
+    var core_s: int = libdata::core::get_key([bor]gdoc, gdoc.root, "core");
+    var[mut] name_ok: bol = false;
+    when(libdata::core::get_str([bor]gdoc, usr, "name")) { on(s) { name_ok = s == "Alice"; } * {} };
+    var[mut] email_ok: bol = false;
+    when(libdata::core::get_str([bor]gdoc, usr, "email")) { on(s) { email_ok = s == "a@b.c"; } * {} };
+    var[mut] desc_ok: bol = false;
+    when(libdata::core::get_str([bor]gdoc, usr, "desc")) { on(s) { desc_ok = s == "line1\nline2"; } * {} };
+    var[mut] ed_ok: bol = false;
+    when(libdata::core::get_str([bor]gdoc, core_s, "editor")) { on(s) { ed_ok = s == "nvim"; } * {} };
+    var[mut] pg_ok: bol = false;
+    when(libdata::core::get_str([bor]gdoc, core_s, "pager")) { on(s) { pg_ok = s == "less"; } * {} };
+    bad = bad + expect_ini("ini: .gitconfig tab/space indented keys + deeper continuation", name_ok and email_ok and desc_ok and ed_ok and pg_ok);
+
+    // allow_hash_comments=false and allow_semicolon_comments=false preserve literal # and ;.
+    var[mut] no_hash: libdata::ini::IniOpts = libdata::ini::opts_default();
+    no_hash.allow_hash_comments = false;
+    var nh_doc: libdata::core::Doc = libdata::ini::parse_with("color = #ff00aa\n", [bor]no_hash) || on(_e) { return bad + 1; };
+    var[mut] nh_ok: bol = false;
+    when(libdata::core::get_str([bor]nh_doc, nh_doc.root, "color")) { on(s) { nh_ok = s == "#ff00aa"; } * {} };
+
+    var[mut] no_semi: libdata::ini::IniOpts = libdata::ini::opts_default();
+    no_semi.allow_semicolon_comments = false;
+    var ns_doc: libdata::core::Doc = libdata::ini::parse_with("path = a ; b\n", [bor]no_semi) || on(_e) { return bad + 1; };
+    var[mut] ns_ok: bol = false;
+    when(libdata::core::get_str([bor]ns_doc, ns_doc.root, "path")) { on(s) { ns_ok = s == "a ; b"; } * {} };
+    bad = bad + expect_ini("ini: allow_hash_comments=false & allow_semicolon_comments=false", nh_ok and ns_ok);
+
+    // space_around_eq=false emitter formatting.
+    var[mut] eq_fmt: libdata::ini::IniFmtOpts = libdata::ini::fmt_default();
+    eq_fmt.space_around_eq = false;
+    var eq_s: str = libdata::ini::format_with([bor]nh_doc, nh_doc.root, [bor]eq_fmt) || on(_e) { return bad + 1; };
+    bad = bad + expect_ini("ini writer: space_around_eq=false", eq_s == "color=\"#ff00aa\"\n");
+
+    // allow_root_keys=false rejects root key.
+    var[mut] no_root: libdata::ini::IniOpts = libdata::ini::opts_default();
+    no_root.allow_root_keys = false;
+    var[mut] nr_rej: bol = false;
+    var _nrd: libdata::core::Doc = libdata::ini::parse_with("a = 1\n", [bor]no_root) || on(e) {
+        nr_rej = libdata::core::error_kind_name(e.kind) == "syntax";
+        bad = bad + expect_ini("ini: allow_root_keys=false rejects root key", nr_rej);
+        // Empty array emission rejected with UnsupportedInFormat.
+        var[mut] ea_doc: libdata::core::Doc = libdata::core::doc_new();
+        var sp0: libdata::core::Span = libdata::core::span_empty();
+        var emp: int = libdata::core::add_array([mut, bor]ea_doc, {}, sp0);
+        var root_o: int = libdata::core::add_object([mut, bor]ea_doc, {}, sp0);
+        libdata::core::object_set([mut, bor]ea_doc, root_o, "tags", sp0, emp) || on(_e2) { bad = bad + 1; };
+        ea_doc.root = root_o;
+        var[mut] ea_rej: bol = false;
+        var _es: str = libdata::ini::format([bor]ea_doc, ea_doc.root) || on(e2) {
+            ea_rej = libdata::core::error_kind_name(e2.kind) == "unsupported_in_format";
+            return bad + expect_ini("ini writer: empty array rejected with UnsupportedInFormat", ea_rej);
+        };
+        return bad + 1;
+    };
+    return bad + 1;
+};
+
 pro test_ini_all(): int = {
     var[mut] bad: int = 0;
     bad = bad + test_ini_sections_quotes_and_continuations();
     bad = bad + test_ini_options_and_dup_policies();
+    bad = bad + test_ini_gitconfig_and_option_matrix();
     return bad;
 };
