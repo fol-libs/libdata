@@ -1,0 +1,121 @@
+// Conformance tests for libdata::csv (RFC 4180 CSV/TSV, multiline quotes, streaming, ragged rows).
+
+pro expect_csv(label: str, ok: bol): int = {
+    if (ok) {
+        std::io::echo_str("ok   " + label);
+        return 0;
+    };
+    std::io::echo_str("FAIL " + label);
+    return 1;
+};
+
+pro test_csv_rfc4180_and_streaming(): int = {
+    var[mut] bad: int = 0;
+
+    // RFC 4180: embedded comma, doubled quotes "", embedded LF & CRLF, trailing empty field.
+    var src: str =
+    "name,note,extra\r\n" +
+    "\"Smith, Alice\",\"He said \"\"hi\"\"\",\r\n" +
+    "Bob,\"line1\nline2\r\nline3\",tail\n";
+
+    var opts: libdata::csv::CsvOpts = libdata::csv::opts_csv();
+    var tbl: libdata::csv::CsvTable = libdata::csv::parse_table(src, [bor]opts) || on(_e) { return bad + 1; };
+    bad = bad + expect_csv("csv RFC 4180: 3 headers and 2 rows", .len(tbl.headers) == 3 and .len(tbl.rows) == 2);
+    bad = bad + expect_csv(
+        "csv RFC 4180: embedded comma + doubled quotes + trailing empty",
+        tbl.rows[0].fields[0] == "Smith, Alice" and tbl.rows[0].fields[1] == "He said \"hi\"" and tbl.rows[0].fields[2] == "",
+    );
+    bad = bad + expect_csv(
+        "csv RFC 4180: embedded LF & CRLF preserved in quoted field",
+        tbl.rows[1].fields[0] == "Bob" and tbl.rows[1].fields[1] == "line1\nline2\r\nline3" and tbl.rows[1].fields[2] == "tail",
+    );
+
+    // Streaming CsvReader exact parity with parse_table.
+    var[mut] r: libdata::csv::CsvReader = libdata::csv::reader_new(src, opts);
+    var[mut] streamed_rows: int = 0;
+    var[mut] row1_ok: bol = false;
+    while (true) {
+        var orow: opt[libdata::csv::CsvRow] = libdata::csv::next_row([mut, bor]r) || on(_e) { return bad + 1; };
+        var[mut] got: bol = false;
+        when(orow) {
+            on(rw) {
+                got = true;
+                if (streamed_rows == 1) {
+                    row1_ok = rw.fields[0] == "Smith, Alice" and rw.fields[1] == "He said \"hi\"" and rw.fields[2] == "";
+                };
+                streamed_rows = streamed_rows + 1;
+            }
+            * {}
+        };
+        if (not got) { break; };
+    };
+    bad = bad + expect_csv("csv streaming: CsvReader parity with parse_table", streamed_rows == 3 and row1_ok);
+
+    // Format table roundtrip.
+    var emitted: str = libdata::csv::format_table([bor]tbl, [bor]opts) || on(_e) { return bad + 1; };
+    var tbl2: libdata::csv::CsvTable = libdata::csv::parse_table(emitted, [bor]opts) || on(_e) { return bad + 1; };
+    bad = bad + expect_csv(
+        "csv writer: format_table roundtrip preserves multiline & quotes",
+        .len(tbl2.rows) == 2 and tbl2.rows[0].fields[1] == "He said \"hi\"" and tbl2.rows[1].fields[1] == "line1\nline2\r\nline3",
+    );
+
+    // parse_doc (has_header=true -> Array of Objects) & format_doc roundtrip.
+    var doc: libdata::core::Doc = libdata::csv::parse_doc(src, [bor]opts) || on(_e) { return bad + 1; };
+    var r0: int = libdata::core::get_at([bor]doc, doc.root, 0);
+    var[mut] r0_name: bol = false;
+    when(libdata::core::get_str([bor]doc, r0, "name")) { on(s) { r0_name = s == "Smith, Alice"; } * {} };
+    var doc_csv: str = libdata::csv::format_doc([bor]doc, doc.root, [bor]opts) || on(_e) { return bad + 1; };
+    var doc2: libdata::core::Doc = libdata::csv::parse_doc(doc_csv, [bor]opts) || on(_e) { return bad + 1; };
+    bad = bad + expect_csv("csv DOM: parse_doc + format_doc roundtrip", r0_name and libdata::core::doc_eq([bor]doc, doc.root, [bor]doc2, doc2.root));
+
+    return bad;
+};
+
+pro test_csv_tsv_ragged_and_bom(): int = {
+    var[mut] bad: int = 0;
+
+    // TSV with UTF-8 BOM.
+    var[mut] tsv_b: vec[u8] = {};
+    tsv_b.push(libdata::core::to_u8(239));
+    tsv_b.push(libdata::core::to_u8(187));
+    tsv_b.push(libdata::core::to_u8(191));
+    libdata::core::bytes_push_str([mut, bor]tsv_b, "k\tv\nx\t1\ny\t2\n");
+    var tsv_s: str = .str_from_bytes([mov]tsv_b);
+    var tsv_opts: libdata::csv::CsvOpts = libdata::csv::opts_tsv();
+    var tdoc: libdata::core::Doc = libdata::csv::parse_doc(tsv_s, [bor]tsv_opts) || on(_e) { return bad + 1; };
+    var t0: int = libdata::core::get_at([bor]tdoc, tdoc.root, 0);
+    var[mut] t0_v: bol = false;
+    when(libdata::core::get_str([bor]tdoc, t0, "v")) { on(s) { t0_v = s == "1"; } * {} };
+    bad = bad + expect_csv("tsv: BOM stripped + tab delimiter", t0_v and libdata::core::len_of([bor]tdoc, tdoc.root) == 2);
+
+    // has_header=false produces Array of Arrays.
+    var[mut] no_hdr: libdata::csv::CsvOpts = libdata::csv::opts_csv();
+    no_hdr.has_header = false;
+    var adoc: libdata::core::Doc = libdata::csv::parse_doc("1,2\n3,4\n", [bor]no_hdr) || on(_e) { return bad + 1; };
+    var a1: int = libdata::core::get_at([bor]adoc, adoc.root, 1);
+    var a1_0: int = libdata::core::get_at([bor]adoc, a1, 0);
+    var[mut] a1_ok: bol = false;
+    when(libdata::core::as_str([bor]adoc, a1_0)) { on(s) { a1_ok = s == "3"; } * {} };
+    bad = bad + expect_csv("csv: has_header=false produces Array of Arrays", a1_ok);
+
+    // Ragged rows allowed when allow_ragged=true, rejected when false.
+    var[mut] rag_ok_opts: libdata::csv::CsvOpts = libdata::csv::opts_csv();
+    rag_ok_opts.allow_ragged = true;
+    var rtbl: libdata::csv::CsvTable = libdata::csv::parse_table("a,b\n1\n2,3,4\n", [bor]rag_ok_opts) || on(_e) { return bad + 1; };
+    bad = bad + expect_csv("csv: allow_ragged=true accepts ragged rows", .len(rtbl.rows) == 2 and .len(rtbl.rows[0].fields) == 1 and .len(rtbl.rows[1].fields) == 3);
+
+    var strict_opts: libdata::csv::CsvOpts = libdata::csv::opts_csv();
+    var[mut] rag_rej: bol = false;
+    var _bad_tbl: libdata::csv::CsvTable = libdata::csv::parse_table("a,b\n1\n", [bor]strict_opts) || on(e) {
+        rag_rej = libdata::core::error_kind_name(e.kind) == "syntax";
+        return bad + expect_csv("csv: allow_ragged=false rejects ragged row", rag_rej);
+    };
+    return bad + 1;
+};
+
+pro test_csv_all(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_csv_rfc4180_and_streaming();
+    bad = bad + test_csv_tsv_ragged_and_bom();
+    return bad;
+};

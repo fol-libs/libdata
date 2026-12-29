@@ -1,0 +1,124 @@
+// Conformance tests for libdata::ini (sections, nested splitting, comments, quotes, continuations, dup policies).
+
+pro expect_ini(label: str, ok: bol): int = {
+    if (ok) {
+        std::io::echo_str("ok   " + label);
+        return 0;
+    };
+    std::io::echo_str("FAIL " + label);
+    return 1;
+};
+
+pro test_ini_sections_quotes_and_continuations(): int = {
+    var[mut] bad: int = 0;
+
+    var src: str =
+    "; top semicolon comment\n" +
+    "# top hash comment\n" +
+    "root_k = hello world # inline comment\n" +
+    "\n" +
+    "[server]\n" +
+    "host = \"127.0.0.1; # not a comment\"\n" +
+    "quote_s = 'raw ; # text'\n" +
+    "multi_bs = first \\\n" +
+    "  second\n" +
+    "multi_ind = lineA\n" +
+    "  lineB\n" +
+    "  lineC\n";
+
+    var doc: libdata::core::Doc = libdata::ini::parse(src) || on(_e) { return bad + 1; };
+    var[mut] rk_ok: bol = false;
+    when(libdata::core::get_str([bor]doc, doc.root, "root_k")) { on(s) { rk_ok = s == "hello world"; } * {} };
+    var srv_id: int = libdata::core::get_key([bor]doc, doc.root, "server");
+    var[mut] host_ok: bol = false;
+    when(libdata::core::get_str([bor]doc, srv_id, "host")) { on(s) { host_ok = s == "127.0.0.1; # not a comment"; } * {} };
+    var[mut] qs_ok: bol = false;
+    when(libdata::core::get_str([bor]doc, srv_id, "quote_s")) { on(s) { qs_ok = s == "raw ; # text"; } * {} };
+    var[mut] bs_ok: bol = false;
+    when(libdata::core::get_str([bor]doc, srv_id, "multi_bs")) { on(s) { bs_ok = s == "first second"; } * {} };
+    var[mut] ind_ok: bol = false;
+    when(libdata::core::get_str([bor]doc, srv_id, "multi_ind")) { on(s) { ind_ok = s == "lineA\nlineB\nlineC"; } * {} };
+
+    bad = bad + expect_ini("ini: root key + inline comment strip", rk_ok);
+    bad = bad + expect_ini("ini: quoted values preserve ; and #", host_ok and qs_ok);
+    bad = bad + expect_ini("ini: backslash & indented continuations", bs_ok and ind_ok);
+
+    // Exact key_span and value span on [server].host (line 6).
+    var[mut] ksp_ok: bol = false;
+    when(libdata::core::key_span_of([bor]doc, srv_id, "host")) {
+        on(sp) { ksp_ok = sp.line == 6 and sp.col == 1; }
+        * {}
+    };
+    bad = bad + expect_ini("ini: key_span accurate", ksp_ok);
+
+    // Format -> parse roundtrip.
+    var emitted: str = libdata::ini::format([bor]doc, doc.root) || on(_e) { return bad + 1; };
+    var reparsed: libdata::core::Doc = libdata::ini::parse(emitted) || on(_e) { return bad + 1; };
+    bad = bad + expect_ini("ini: format -> parse roundtrip doc_eq", libdata::core::doc_eq([bor]doc, doc.root, [bor]reparsed, reparsed.root));
+
+    return bad;
+};
+
+pro test_ini_options_and_dup_policies(): int = {
+    var[mut] bad: int = 0;
+
+    // Nested section splitting + colon delimiter + typed_scalars + CollectArray.
+    var[mut] opts: libdata::ini::IniOpts = libdata::ini::opts_default();
+    opts.nested_section_sep = ".";
+    opts.allow_colon_delimiter = true;
+    opts.typed_scalars = true;
+    opts.duplicate_keys = libdata::core::DupKeyPolicy::CollectArray;
+
+    var src: str =
+    "[db.primary]\n" +
+    "port: 5432\n" +
+    "ssl = true\n" +
+    "ratio = 0.75\n" +
+    "tag = alpha\n" +
+    "tag = beta\n" +
+    "tag = gamma\n";
+
+    var doc: libdata::core::Doc = libdata::ini::parse_with(src, [bor]opts) || on(_e) { return bad + 1; };
+    var db_id: int = libdata::core::get_key([bor]doc, doc.root, "db");
+    var pri_id: int = libdata::core::get_key([bor]doc, db_id, "primary");
+    var[mut] port_ok: bol = false;
+    when(libdata::core::get_int([bor]doc, pri_id, "port")) { on(v) { port_ok = v == 5432; } * {} };
+    var[mut] ssl_ok: bol = false;
+    when(libdata::core::get_bool([bor]doc, pri_id, "ssl")) { on(v) { ssl_ok = v; } * {} };
+    var[mut] ratio_ok: bol = false;
+    when(libdata::core::get_flt([bor]doc, pri_id, "ratio")) { on(v) { ratio_ok = v == 0.75; } * {} };
+    var tag_id: int = libdata::core::get_key([bor]doc, pri_id, "tag");
+    bad = bad + expect_ini(
+        "ini: nested [db.primary] + colon + typed_scalars + CollectArray",
+        port_ok and ssl_ok and ratio_ok and libdata::core::len_of([bor]doc, tag_id) == 3,
+    );
+
+    // Format nested INI with repeated keys and roundtrip back with same options.
+    var fmt_s: str = libdata::ini::format([bor]doc, doc.root) || on(_e) { return bad + 1; };
+    var rep: libdata::core::Doc = libdata::ini::parse_with(fmt_s, [bor]opts) || on(_e) { return bad + 1; };
+    bad = bad + expect_ini("ini: nested + repeated-key roundtrip", libdata::core::doc_eq([bor]doc, doc.root, [bor]rep, rep.root));
+
+    // DupKeyPolicy::FirstWins and Reject.
+    var[mut] o_first: libdata::ini::IniOpts = libdata::ini::opts_default();
+    o_first.duplicate_keys = libdata::core::DupKeyPolicy::FirstWins;
+    var df: libdata::core::Doc = libdata::ini::parse_with("a = 1\na = 2\n", [bor]o_first) || on(_e) { return bad + 1; };
+    var[mut] f_ok: bol = false;
+    when(libdata::core::get_str([bor]df, df.root, "a")) { on(s) { f_ok = s == "1"; } * {} };
+    bad = bad + expect_ini("ini dup: FirstWins", f_ok);
+
+    var[mut] o_rej: libdata::ini::IniOpts = libdata::ini::opts_default();
+    o_rej.duplicate_keys = libdata::core::DupKeyPolicy::Reject;
+    var[mut] rej_ok: bol = false;
+    var _dr: libdata::core::Doc = libdata::ini::parse_with("a = 1\na = 2\n", [bor]o_rej) || on(e) {
+        rej_ok = libdata::core::error_kind_name(e.kind) == "duplicate_key";
+        return bad + expect_ini("ini dup: Reject", rej_ok);
+    };
+    return bad + 1;
+};
+
+pro test_ini_all(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_ini_sections_quotes_and_continuations();
+    bad = bad + test_ini_options_and_dup_policies();
+    return bad;
+};

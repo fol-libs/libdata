@@ -1,0 +1,182 @@
+// RFC 4180 minimal-quoting CSV/TSV row, table, and DOM writer.
+
+fun csv_field_needs_quote(s: str, delim: int, quote: int): bol = {
+    if (quote == 0) { return false; };
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == delim or c == quote or c == 10 or c == 13) {
+            return true;
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+pro[exp] write_row(fields[bor]: vec[str], opts[bor]: CsvOpts, out[mut, bor]: vec[u8]): non = {
+    var delim: int = core::u8_to_int(opts.delimiter);
+    var quote: int = core::u8_to_int(opts.quote);
+    var n: int = .len(fields);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (i > 0) { out.push(opts.delimiter); };
+        var f: str = fields[i];
+        if (csv_field_needs_quote(f, delim, quote)) {
+            out.push(opts.quote);
+            var fb: vec[u8] = .str_bytes(f);
+            var fn: int = .len(fb);
+            var[mut] j: int = 0;
+            while (j < fn) {
+                if (core::u8_to_int(fb[j]) == quote) {
+                    out.push(opts.quote);
+                };
+                out.push(fb[j]);
+                j = j + 1;
+            };
+            out.push(opts.quote);
+        } else {
+            core::bytes_push_str(out, f);
+        };
+        i = i + 1;
+    };
+    out.push(core::to_u8(10));
+    return;
+};
+
+pro[exp] format_table(tbl[bor]: CsvTable, opts[bor]: CsvOpts): str / core::DataError = {
+    var[mut] out: vec[u8] = {};
+    if (opts.has_header and .len(tbl.headers) > 0) {
+        write_row([bor]tbl.headers, opts, [mut, bor]out);
+        core::check_encoded([bor]opts.limits, core::span_empty(), "", .len(out)) || report;
+    };
+    var rn: int = .len(tbl.rows);
+    var[mut] i: int = 0;
+    while (i < rn) {
+        write_row([bor]tbl.rows[i].fields, opts, [mut, bor]out);
+        core::check_encoded([bor]opts.limits, core::span_empty(), "", .len(out)) || report;
+        i = i + 1;
+    };
+    return .str_from_bytes([mov]out);
+};
+
+fun csv_cell_to_str(doc[bor]: core::Doc, id: int): str / core::DataError = {
+    if (id < 0 or id >= .len(doc.nodes)) { return ""; };
+    var sp: core::Span = core::span_of(doc, id);
+    var k: int = doc.nodes[id].kind;
+    when(k) {
+        case(core::KIND_NULL) { return ""; }
+        case(core::KIND_BOOL) {
+            if (doc.nodes[id].bol_val) { return "true"; };
+            return "false";
+        }
+        case(core::KIND_INT) { return std::fmt::int_to_str(doc.nodes[id].int_val); }
+        case(core::KIND_FLT) { return core::fmt_float_text(doc.nodes[id].flt_val); }
+        case(core::KIND_STR) {
+            if (doc.nodes[id].is_raw_bytes) {
+                if (not core::is_valid_utf8([bor]doc.nodes[id].raw_bytes)) {
+                    report core::make_error(core::ErrorKind::InvalidUtf8, sp, "", "CSV cell must be valid UTF-8");
+                };
+                return .str_from_bytes(doc.nodes[id].raw_bytes);
+            };
+            return doc.nodes[id].str_val;
+        }
+        case(core::KIND_DATETIME) { return core::datetime_format([bor]doc.nodes[id].dt_val); }
+        * {
+            report core::make_error(core::ErrorKind::UnsupportedInFormat, sp, "", "CSV cell cannot be nested array or object");
+        }
+    };
+    return "";
+};
+
+fun str_vec_contains(v[bor]: vec[str], s: str): bol = {
+    var n: int = .len(v);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (v[i] == s) { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+pro[exp] format_doc(doc[bor]: core::Doc, id: int, opts[bor]: CsvOpts): str / core::DataError = {
+    if (id < 0 or id >= .len(doc.nodes)) {
+        report core::make_error(core::ErrorKind::IndexOutOfBounds, core::span_empty(), "", "invalid node id for CSV output");
+    };
+    if (doc.nodes[id].kind != core::KIND_ARRAY) {
+        report core::make_error(core::ErrorKind::UnsupportedInFormat, core::span_of(doc, id), "", "CSV root document must be an array of rows");
+    };
+    var rn: int = .len(doc.nodes[id].items);
+    if (rn == 0) { return ""; };
+
+    var first_id: int = doc.nodes[id].items[0];
+    var first_k: int = doc.nodes[first_id].kind;
+    var[mut] out: vec[u8] = {};
+
+    if (first_k == core::KIND_OBJECT) {
+        var[mut] headers: vec[str] = {};
+        var[mut] ri: int = 0;
+        while (ri < rn) {
+            var rid: int = doc.nodes[id].items[ri];
+            if (doc.nodes[rid].kind != core::KIND_OBJECT) {
+                report core::make_error(core::ErrorKind::TypeMismatch, core::span_of(doc, rid), "", "expected object row in CSV document");
+            };
+            var pn: int = .len(doc.nodes[rid].pairs);
+            var[mut] pi: int = 0;
+            while (pi < pn) {
+                var k: str = doc.nodes[rid].pairs[pi].key;
+                if (not str_vec_contains([bor]headers, k)) {
+                    headers.push(k);
+                };
+                pi = pi + 1;
+            };
+            ri = ri + 1;
+        };
+        if (opts.has_header) {
+            write_row([bor]headers, opts, [mut, bor]out);
+            core::check_encoded([bor]opts.limits, core::span_empty(), "", .len(out)) || report;
+        };
+        var hn: int = .len(headers);
+        ri = 0;
+        while (ri < rn) {
+            var rid: int = doc.nodes[id].items[ri];
+            var[mut] row_fields: vec[str] = {};
+            var[mut] hi: int = 0;
+            while (hi < hn) {
+                var cid: int = core::get_key(doc, rid, headers[hi]);
+                var cell: str = csv_cell_to_str(doc, cid) || report;
+                row_fields.push(cell);
+                hi = hi + 1;
+            };
+            write_row([bor]row_fields, opts, [mut, bor]out);
+            core::check_encoded([bor]opts.limits, core::span_empty(), "", .len(out)) || report;
+            ri = ri + 1;
+        };
+        return .str_from_bytes([mov]out);
+    };
+
+    if (first_k == core::KIND_ARRAY) {
+        var[mut] ri: int = 0;
+        while (ri < rn) {
+            var rid: int = doc.nodes[id].items[ri];
+            if (doc.nodes[rid].kind != core::KIND_ARRAY) {
+                report core::make_error(core::ErrorKind::TypeMismatch, core::span_of(doc, rid), "", "expected array row in CSV document");
+            };
+            var cn: int = .len(doc.nodes[rid].items);
+            var[mut] row_fields: vec[str] = {};
+            var[mut] ci: int = 0;
+            while (ci < cn) {
+                var cell: str = csv_cell_to_str(doc, doc.nodes[rid].items[ci]) || report;
+                row_fields.push(cell);
+                ci = ci + 1;
+            };
+            write_row([bor]row_fields, opts, [mut, bor]out);
+            core::check_encoded([bor]opts.limits, core::span_empty(), "", .len(out)) || report;
+            ri = ri + 1;
+        };
+        return .str_from_bytes([mov]out);
+    };
+
+    report core::make_error(core::ErrorKind::UnsupportedInFormat, core::span_of(doc, first_id), "", "CSV rows must be objects or arrays");
+};

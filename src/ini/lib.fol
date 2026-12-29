@@ -1,0 +1,60 @@
+// Sectioned INI parser and emitter facade.
+
+use std: pkg = {"std"};
+use core: loc = {"../core"};
+
+typ[exp] IniOpts: rec = {
+    allow_semicolon_comments: bol,
+    allow_hash_comments: bol,
+    allow_colon_delimiter: bol,
+    allow_root_keys: bol,
+    nested_section_sep: str,
+    allow_quoted_values: bol,
+    allow_multiline: bol,
+    typed_scalars: bol,
+    duplicate_keys: core::DupKeyPolicy,
+    limits: core::Limits,
+};
+
+typ[exp] IniFmtOpts: rec = {
+    sort_keys: bol,
+    space_around_eq: bol,
+    quote_when_needed: bol,
+    limits: core::Limits,
+};
+
+fun[exp] opts_default(): IniOpts = {
+    return {
+        allow_semicolon_comments = true,
+        allow_hash_comments = true,
+        allow_colon_delimiter = false,
+        allow_root_keys = true,
+        nested_section_sep = "",
+        allow_quoted_values = true,
+        allow_multiline = true,
+        typed_scalars = false,
+        duplicate_keys = core::DupKeyPolicy::LastWins,
+        limits = core::limits_default(),
+    };
+};
+
+fun[exp] fmt_default(): IniFmtOpts = {
+    return {
+        sort_keys = false,
+        space_around_eq = true,
+        quote_when_needed = true,
+        limits = core::limits_default(),
+    };
+};
+
+pro[exp] parse(text: str): core::Doc / core::DataError = {
+    var opts: IniOpts = opts_default();
+    var doc: core::Doc = parse_with(text, [bor]opts) || report;
+    return doc;
+};
+
+pro[exp] format(doc[bor]: core::Doc, id: int): str / core::DataError = {
+    var opts: IniFmtOpts = fmt_default();
+    var s: str = format_with(doc, id, [bor]opts) || report;
+    return s;
+};

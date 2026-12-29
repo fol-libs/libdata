@@ -1,0 +1,173 @@
+// Sectioned INI emitter with optional key sorting, quoting, and repeated-key array output.
+
+fun ini_needs_quoting(s: str): bol = {
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    if (n == 0) { return false; };
+    var first: int = core::u8_to_int(b[0]);
+    var last: int = core::u8_to_int(b[n - 1]);
+    if (first == 32 or first == 9 or last == 32 or last == 9 or first == 34 or first == 39) {
+        return true;
+    };
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c < 32 or c == 127 or c == 59 or c == 35 or c == 92) {
+            return true;
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+pro write_ini_quoted(s: str, out[mut, bor]: vec[u8]): non = {
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    out.push(core::to_u8(34));
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 34) { out.push(92); out.push(34); }
+        else if (c == 92) { out.push(92); out.push(92); }
+        else if (c == 10) { out.push(92); out.push(110); }
+        else if (c == 13) { out.push(92); out.push(114); }
+        else if (c == 9) { out.push(92); out.push(116); }
+        else if (c < 32 or c == 127) {
+            core::bytes_push_str(out, "\\u" + core::fmt_hex4_upper(c));
+        } else {
+            out.push(b[i]);
+        };
+        i = i + 1;
+    };
+    out.push(core::to_u8(34));
+    return;
+};
+
+pro write_ini_scalar(doc[bor]: core::Doc, id: int, opts[bor]: IniFmtOpts, out[mut, bor]: vec[u8]): non / core::DataError = {
+    var sp: core::Span = core::span_of(doc, id);
+    var k: int = doc.nodes[id].kind;
+    when(k) {
+        case(core::KIND_NULL) {
+            report core::make_error(core::ErrorKind::UnsupportedInFormat, sp, "", "INI cannot represent null");
+        }
+        case(core::KIND_BOOL) {
+            if (doc.nodes[id].bol_val) { core::bytes_push_str(out, "true"); }
+            else { core::bytes_push_str(out, "false"); };
+        }
+        case(core::KIND_INT) {
+            core::bytes_push_str(out, std::fmt::int_to_str(doc.nodes[id].int_val));
+        }
+        case(core::KIND_FLT) {
+            var f: flt = doc.nodes[id].flt_val;
+            if (.is_nan(f) or .is_inf(f)) {
+                report core::make_error(core::ErrorKind::UnsupportedInFormat, sp, "", "INI cannot represent NaN or Infinity");
+            };
+            core::bytes_push_str(out, core::fmt_float_text(f));
+        }
+        case(core::KIND_STR) {
+            var[mut] s: str = "";
+            if (doc.nodes[id].is_raw_bytes) {
+                if (not core::is_valid_utf8([bor]doc.nodes[id].raw_bytes)) {
+                    report core::make_error(core::ErrorKind::InvalidUtf8, sp, "", "INI strings must be valid UTF-8");
+                };
+                s = .str_from_bytes(doc.nodes[id].raw_bytes);
+            } else {
+                s = doc.nodes[id].str_val;
+            };
+            if (opts.quote_when_needed and ini_needs_quoting(s)) {
+                write_ini_quoted(s, out);
+            } else {
+                core::bytes_push_str(out, s);
+            };
+        }
+        case(core::KIND_DATETIME) {
+            core::bytes_push_str(out, core::datetime_format([bor]doc.nodes[id].dt_val));
+        }
+        * {
+            report core::make_error(core::ErrorKind::UnsupportedInFormat, sp, "", "INI entry value must be scalar or scalar array");
+        }
+    };
+    core::check_encoded([bor]opts.limits, sp, "", .len(out)) || report;
+    return;
+};
+
+pro write_ini_entry(
+    doc[bor]: core::Doc,
+    key: str,
+    val_id: int,
+    opts[bor]: IniFmtOpts,
+    out[mut, bor]: vec[u8],
+): non / core::DataError = {
+    var[mut] eq: str = "=";
+    if (opts.space_around_eq) { eq = " = "; };
+    if (doc.nodes[val_id].kind == core::KIND_ARRAY) {
+        var n: int = .len(doc.nodes[val_id].items);
+        var[mut] i: int = 0;
+        while (i < n) {
+            core::bytes_push_str(out, key);
+            core::bytes_push_str(out, eq);
+            write_ini_scalar(doc, doc.nodes[val_id].items[i], opts, out) || report;
+            out.push(core::to_u8(10));
+            i = i + 1;
+        };
+        return;
+    };
+    core::bytes_push_str(out, key);
+    core::bytes_push_str(out, eq);
+    write_ini_scalar(doc, val_id, opts, out) || report;
+    out.push(core::to_u8(10));
+    return;
+};
+
+pro write_ini_section(
+    doc[bor]: core::Doc,
+    id: int,
+    prefix: str,
+    depth: int,
+    opts[bor]: IniFmtOpts,
+    out[mut, bor]: vec[u8],
+): non / core::DataError = {
+    var sp: core::Span = core::span_of(doc, id);
+    core::check_depth([bor]opts.limits, sp, prefix, depth) || report;
+    var[mut] pairs: vec[core::Pair] = doc.nodes[id].pairs;
+    if (opts.sort_keys) { core::sort_pairs_utf8([mut, bor]pairs); };
+    var n: int = .len(pairs);
+
+    // Emit direct scalar/array keys first.
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (doc.nodes[pairs[i].val].kind != core::KIND_OBJECT) {
+            write_ini_entry(doc, pairs[i].key, pairs[i].val, opts, out) || report;
+        };
+        i = i + 1;
+    };
+
+    // Emit child [section] blocks.
+    i = 0;
+    while (i < n) {
+        var vid: int = pairs[i].val;
+        if (doc.nodes[vid].kind == core::KIND_OBJECT) {
+            var[mut] sec_name: str = pairs[i].key;
+            if (.len(prefix) > 0) { sec_name = prefix + "." + sec_name; };
+            if (.len(out) > 0) { out.push(core::to_u8(10)); };
+            out.push(core::to_u8(91));
+            core::bytes_push_str(out, sec_name);
+            core::bytes_push_str(out, "]\n");
+            write_ini_section(doc, vid, sec_name, depth + 1, opts, out) || report;
+        };
+        i = i + 1;
+    };
+    return;
+};
+
+pro[exp] format_with(doc[bor]: core::Doc, id: int, opts[bor]: IniFmtOpts): str / core::DataError = {
+    if (id < 0 or id >= .len(doc.nodes)) {
+        report core::make_error(core::ErrorKind::IndexOutOfBounds, core::span_empty(), "", "invalid node id for INI output");
+    };
+    if (doc.nodes[id].kind != core::KIND_OBJECT) {
+        report core::make_error(core::ErrorKind::UnsupportedInFormat, core::span_of(doc, id), "", "INI root document must be an object");
+    };
+    var[mut] out: vec[u8] = {};
+    write_ini_section(doc, id, "", 0, opts, [mut, bor]out) || report;
+    return .str_from_bytes([mov]out);
+};

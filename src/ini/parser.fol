@@ -1,0 +1,406 @@
+// INI parser supporting sections, nested splitting, comments, quotes, continuations, and dup policies.
+
+typ IniLine: rec = {
+    start: int,
+    end: int,
+    line_num: int,
+};
+
+fun is_ini_ws(b: int): bol = {
+    return b == 32 or b == 9;
+};
+
+fun is_ini_comment_char(b: int, opts[bor]: IniOpts): bol = {
+    return (b == 59 and opts.allow_semicolon_comments) or (b == 35 and opts.allow_hash_comments);
+};
+
+// Split source bytes into lines preserving exact byte ranges and 1-based line numbers.
+fun split_ini_lines(src[bor]: vec[u8], start_pos: int): vec[IniLine] = {
+    var n: int = .len(src);
+    var[mut] out: vec[IniLine] = {};
+    var[mut] i: int = start_pos;
+    var[mut] line_num: int = 1;
+    while (i < n) {
+        var ls: int = i;
+        while (i < n) {
+            var b: int = core::u8_to_int(src[i]);
+            if (b == 10 or b == 13) { break; };
+            i = i + 1;
+        };
+        var le: int = i;
+        if (i < n) {
+            if (core::u8_to_int(src[i]) == 13 and i + 1 < n and core::u8_to_int(src[i + 1]) == 10) {
+                i = i + 2;
+            } else {
+                i = i + 1;
+            };
+        };
+        var ln: IniLine = { start = ls, end = le, line_num = line_num };
+        out.push([mov]ln);
+        line_num = line_num + 1;
+    };
+    return out;
+};
+
+fun trim_range_left(src[bor]: vec[u8], lo: int, hi: int): int = {
+    var[mut] i: int = lo;
+    while (i < hi and is_ini_ws(core::u8_to_int(src[i]))) { i = i + 1; };
+    return i;
+};
+
+fun trim_range_right(src[bor]: vec[u8], lo: int, hi: int): int = {
+    var[mut] i: int = hi;
+    while (i > lo and is_ini_ws(core::u8_to_int(src[i - 1]))) { i = i - 1; };
+    return i;
+};
+
+// Parse quoted INI value ("..." or '...') with basic escapes, ignoring comments inside quotes.
+pro parse_ini_quoted(src[bor]: vec[u8], lo: int, hi: int, line_num: int, line_start: int, opts[bor]: IniOpts): str / core::DataError = {
+    var quote: int = core::u8_to_int(src[lo]);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = lo + 1;
+    var[mut] closed: bol = false;
+    while (i < hi) {
+        var b: int = core::u8_to_int(src[i]);
+        if (b == quote) {
+            i = i + 1;
+            closed = true;
+            break;
+        };
+        if (b == 92 and quote == 34) {
+            i = i + 1;
+            if (i >= hi) {
+                report core::make_error(core::ErrorKind::InvalidEscape, core::span_make(i - 1, hi, line_num, i - line_start), "", "unterminated escape in INI string");
+            };
+            var e: int = core::u8_to_int(src[i]);
+            if (e == 34) { out.push(core::to_u8(34)); i = i + 1; }
+            else if (e == 39) { out.push(core::to_u8(39)); i = i + 1; }
+            else if (e == 92) { out.push(core::to_u8(92)); i = i + 1; }
+            else if (e == 110) { out.push(core::to_u8(10)); i = i + 1; }
+            else if (e == 114) { out.push(core::to_u8(13)); i = i + 1; }
+            else if (e == 116) { out.push(core::to_u8(9)); i = i + 1; }
+            else if (e == 48) { out.push(core::to_u8(0)); i = i + 1; }
+            else if (e == 117) {
+                var cp: int = core::parse_hex_range(src, i + 1, 4);
+                if (cp < 0 or core::is_surrogate(cp)) {
+                    report core::make_error(core::ErrorKind::InvalidUnicode, core::span_make(i - 1, .min(i + 5, hi), line_num, i - line_start), "", "invalid \\uXXXX escape in INI");
+                };
+                var _ok: bol = core::encode_utf8_cp([mut, bor]out, cp);
+                i = i + 5;
+            } else {
+                out.push(src[i]);
+                i = i + 1;
+            };
+        } else {
+            out.push(src[i]);
+            i = i + 1;
+        };
+    };
+    if (not closed) {
+        report core::make_error(core::ErrorKind::UnexpectedEof, core::span_make(lo, hi, line_num, lo - line_start + 1), "", "unterminated quoted INI value");
+    };
+    var tail: int = trim_range_left(src, i, hi);
+    if (tail < hi and not is_ini_comment_char(core::u8_to_int(src[tail]), opts)) {
+        report core::make_error(core::ErrorKind::Syntax, core::span_make(tail, hi, line_num, tail - line_start + 1), "", "unexpected trailing characters after quoted INI value");
+    };
+    return .str_from_bytes([mov]out);
+};
+
+// Strip unquoted inline comment from [lo, hi) when preceded by whitespace or at start.
+fun strip_unquoted_comment(src[bor]: vec[u8], lo: int, hi: int, opts[bor]: IniOpts): int = {
+    var[mut] i: int = lo;
+    while (i < hi) {
+        var b: int = core::u8_to_int(src[i]);
+        if (is_ini_comment_char(b, opts)) {
+            if (i == lo or is_ini_ws(core::u8_to_int(src[i - 1]))) {
+                return trim_range_right(src, lo, i);
+            };
+        };
+        i = i + 1;
+    };
+    return trim_range_right(src, lo, hi);
+};
+
+// Insert scalar value into target object honoring DupKeyPolicy and Limits.
+pro ini_insert_value(
+    doc[mut, bor]: core::Doc,
+    obj_id: int,
+    key: str,
+    key_span: core::Span,
+    val_id: int,
+    opts[bor]: IniOpts,
+    budget[mut, bor]: core::Budget,
+): non / core::DataError = {
+    var existing: int = core::get_key([bor]doc, obj_id, key);
+    if (existing >= 0) {
+        when(opts.duplicate_keys) {
+            is(core::DupKeyPolicy::Reject) {
+                report core::make_error(core::ErrorKind::DuplicateKey, key_span, key, "duplicate INI key: " + key);
+            }
+            is(core::DupKeyPolicy::LastWins) {
+                core::object_set(doc, obj_id, key, key_span, val_id) || report;
+            }
+            is(core::DupKeyPolicy::FirstWins) {}
+            is(core::DupKeyPolicy::CollectArray) {
+                if (core::kind_of([bor]doc, existing) == core::KIND_ARRAY) {
+                    core::array_push(doc, existing, val_id) || report;
+                } else {
+                    var[mut] items: vec[int] = {};
+                    items.push(existing);
+                    items.push(val_id);
+                    core::charge_node(budget, key_span, key, 0) || report;
+                    var arr_id: int = core::push_array(doc, [mov]items, key_span, opts.limits.track_spans);
+                    core::object_set(doc, obj_id, key, key_span, arr_id) || report;
+                };
+            }
+            * {}
+        };
+        return;
+    };
+    core::charge_bytes(budget, key_span, key, .len(key)) || report;
+    core::object_set(doc, obj_id, key, key_span, val_id) || report;
+    core::check_keys([bor]opts.limits, key_span, key, core::len_of([bor]doc, obj_id)) || report;
+    return;
+};
+
+// Resolve or create nested section objects according to nested_section_sep.
+pro ini_resolve_section(
+    doc[mut, bor]: core::Doc,
+    root_id: int,
+    raw_name: str,
+    sec_span: core::Span,
+    opts[bor]: IniOpts,
+    budget[mut, bor]: core::Budget,
+): int / core::DataError = {
+    var[mut] segs: vec[str] = {};
+    if (.len(opts.nested_section_sep) > 0) {
+        segs = std::strn::split(raw_name, opts.nested_section_sep);
+    } else {
+        segs.push(raw_name);
+    };
+    var sn: int = .len(segs);
+    core::check_depth([bor]opts.limits, sec_span, raw_name, sn) || report;
+    var[mut] cur: int = root_id;
+    var[mut] i: int = 0;
+    while (i < sn) {
+        var seg: str = std::strn::trim(segs[i]);
+        if (.len(seg) == 0) {
+            report core::make_error(core::ErrorKind::Syntax, sec_span, raw_name, "empty INI section segment");
+        };
+        var existing: int = core::get_key([bor]doc, cur, seg);
+        if (existing >= 0) {
+            if (core::kind_of([bor]doc, existing) != core::KIND_OBJECT) {
+                report core::make_error(core::ErrorKind::DuplicateKey, sec_span, seg, "INI section conflicts with existing scalar key: " + seg);
+            };
+            cur = existing;
+        } else {
+            core::charge_node(budget, sec_span, seg, .len(seg)) || report;
+            var child: int = core::push_object(doc, {}, sec_span, opts.limits.track_spans);
+            core::object_set(doc, cur, seg, sec_span, child) || report;
+            core::check_keys([bor]opts.limits, sec_span, seg, core::len_of([bor]doc, cur)) || report;
+            cur = child;
+        };
+        i = i + 1;
+    };
+    return cur;
+};
+
+// Materialize an INI value string into a typed or string node.
+pro ini_make_scalar(
+    doc[mut, bor]: core::Doc,
+    val: str,
+    quoted: bol,
+    sp: core::Span,
+    opts[bor]: IniOpts,
+    budget[mut, bor]: core::Budget,
+): int / core::DataError = {
+    var track: bol = opts.limits.track_spans;
+    if (opts.typed_scalars and not quoted) {
+        if (val == "true") {
+            core::charge_node(budget, sp, "", 0) || report;
+            return core::push_bool(doc, true, sp, track);
+        };
+        if (val == "false") {
+            core::charge_node(budget, sp, "", 0) || report;
+            return core::push_bool(doc, false, sp, track);
+        };
+        when(core::parse_i64_strict(val)) {
+            on(iv) {
+                core::charge_node(budget, sp, "", 0) || report;
+                return core::push_int(doc, iv, sp, track);
+            }
+            * {}
+        };
+        if (std::strn::find(val, ".") >= 0 or std::strn::find(val, "e") >= 0 or std::strn::find(val, "E") >= 0) {
+            when(core::parse_f64_finite(val)) {
+                on(fv) {
+                    core::charge_node(budget, sp, "", 0) || report;
+                    return core::push_flt(doc, fv, sp, track);
+                }
+                * {}
+            };
+        };
+    };
+    core::charge_node(budget, sp, "", .len(val)) || report;
+    return core::push_str(doc, val, sp, track);
+};
+
+pro[exp] parse_with(text: str, opts[bor]: IniOpts): core::Doc / core::DataError = {
+    var src: vec[u8] = .str_bytes(text);
+    var n: int = .len(src);
+    if (n > opts.limits.max_bytes) {
+        report core::make_error(core::ErrorKind::LimitBytes, core::span_empty(), "", "INI input exceeds max_bytes");
+    };
+    core::validate_utf8([bor]src) || report;
+    var[mut] start_pos: int = 0;
+    if (n >= 3 and core::u8_to_int(src[0]) == 239 and core::u8_to_int(src[1]) == 187 and core::u8_to_int(src[2]) == 191) {
+        start_pos = 3;
+    };
+
+    var[mut] budget: core::Budget = core::budget_new(opts.limits, n);
+    var[mut] doc: core::Doc = core::doc_new();
+    var root_sp: core::Span = core::span_make(start_pos, n, 1, 1);
+    core::charge_node([mut, bor]budget, root_sp, "", 0) || report;
+    var root_id: int = core::push_object([mut, bor]doc, {}, root_sp, opts.limits.track_spans);
+    doc.root = root_id;
+
+    var lines: vec[IniLine] = split_ini_lines([bor]src, start_pos);
+    var lcount: int = .len(lines);
+    var[mut] cur_sec: int = root_id;
+    var[mut] in_section: bol = false;
+    var[mut] li: int = 0;
+
+    while (li < lcount) {
+        var ln: IniLine = lines[li];
+        var tlo: int = trim_range_left([bor]src, ln.start, ln.end);
+        if (tlo >= ln.end or is_ini_comment_char(core::u8_to_int(src[tlo]), opts)) {
+            li = li + 1;
+        } else if (core::u8_to_int(src[tlo]) == 91) {
+            // Section header [name].
+            var[mut] close_i: int = tlo + 1;
+            while (close_i < ln.end and core::u8_to_int(src[close_i]) != 93) {
+                close_i = close_i + 1;
+            };
+            if (close_i >= ln.end) {
+                report core::make_error(
+                    core::ErrorKind::Syntax,
+                    core::span_make(tlo, ln.end, ln.line_num, tlo - ln.start + 1),
+                    "",
+                    "unterminated INI section header",
+                );
+            };
+            var tail: int = trim_range_left([bor]src, close_i + 1, ln.end);
+            if (tail < ln.end and not is_ini_comment_char(core::u8_to_int(src[tail]), opts)) {
+                report core::make_error(
+                    core::ErrorKind::Syntax,
+                    core::span_make(tail, ln.end, ln.line_num, tail - ln.start + 1),
+                    "",
+                    "unexpected trailing text after INI section header",
+                );
+            };
+            var name_lo: int = trim_range_left([bor]src, tlo + 1, close_i);
+            var name_hi: int = trim_range_right([bor]src, name_lo, close_i);
+            if (name_lo >= name_hi) {
+                report core::make_error(
+                    core::ErrorKind::Syntax,
+                    core::span_make(tlo, close_i + 1, ln.line_num, tlo - ln.start + 1),
+                    "",
+                    "empty INI section name",
+                );
+            };
+            var sec_name: str = .str_from_bytes(core::bytes_slice([bor]src, name_lo, name_hi));
+            var sec_sp: core::Span = core::span_make(tlo, close_i + 1, ln.line_num, tlo - ln.start + 1);
+            cur_sec = ini_resolve_section([mut, bor]doc, root_id, sec_name, sec_sp, opts, [mut, bor]budget) || report;
+            in_section = true;
+            li = li + 1;
+        } else {
+            // Key = value (or key : value) assignment.
+            if (not in_section and not opts.allow_root_keys) {
+                report core::make_error(
+                    core::ErrorKind::Syntax,
+                    core::span_make(tlo, ln.end, ln.line_num, tlo - ln.start + 1),
+                    "",
+                    "root keys outside sections are disabled",
+                );
+            };
+            var[mut] delim_i: int = 0 - 1;
+            var[mut] scan: int = tlo;
+            while (scan < ln.end) {
+                var c: int = core::u8_to_int(src[scan]);
+                if (c == 61 or (c == 58 and opts.allow_colon_delimiter)) {
+                    delim_i = scan;
+                    break;
+                };
+                scan = scan + 1;
+            };
+            if (delim_i < 0) {
+                report core::make_error(
+                    core::ErrorKind::Syntax,
+                    core::span_make(tlo, ln.end, ln.line_num, tlo - ln.start + 1),
+                    "",
+                    "expected '=' delimiter in INI entry",
+                );
+            };
+            var key_hi: int = trim_range_right([bor]src, tlo, delim_i);
+            if (tlo >= key_hi) {
+                report core::make_error(
+                    core::ErrorKind::Syntax,
+                    core::span_make(tlo, delim_i, ln.line_num, tlo - ln.start + 1),
+                    "",
+                    "empty INI key",
+                );
+            };
+            var key: str = .str_from_bytes(core::bytes_slice([bor]src, tlo, key_hi));
+            var key_sp: core::Span = core::span_make(tlo, key_hi, ln.line_num, tlo - ln.start + 1);
+
+            var vlo: int = trim_range_left([bor]src, delim_i + 1, ln.end);
+            var[mut] vend: int = ln.end;
+            var[mut] val_str: str = "";
+            var[mut] is_quoted: bol = false;
+
+            if (vlo < ln.end and opts.allow_quoted_values and (core::u8_to_int(src[vlo]) == 34 or core::u8_to_int(src[vlo]) == 39)) {
+                is_quoted = true;
+                val_str = parse_ini_quoted([bor]src, vlo, ln.end, ln.line_num, ln.start, opts) || report;
+                li = li + 1;
+            } else {
+                var vhi: int = strip_unquoted_comment([bor]src, vlo, ln.end, opts);
+                vend = vhi;
+                val_str = .str_from_bytes(core::bytes_slice([bor]src, vlo, vhi));
+                li = li + 1;
+
+                // Trailing backslash line continuations.
+                while (opts.allow_multiline and .len(val_str) > 0 and std::strn::byte_at(val_str, .len(val_str) - 1) == 92 and li < lcount) {
+                    val_str = std::strn::sub(val_str, 0, .len(val_str) - 1);
+                    var nln: IniLine = lines[li];
+                    var nlo: int = trim_range_left([bor]src, nln.start, nln.end);
+                    var nhi: int = strip_unquoted_comment([bor]src, nlo, nln.end, opts);
+                    val_str = val_str + .str_from_bytes(core::bytes_slice([bor]src, nlo, nhi));
+                    vend = nhi;
+                    li = li + 1;
+                };
+
+                // Indented continuation lines.
+                while (opts.allow_multiline and li < lcount) {
+                    var nln: IniLine = lines[li];
+                    if (nln.start >= nln.end or not is_ini_ws(core::u8_to_int(src[nln.start]))) {
+                        break;
+                    };
+                    var nlo: int = trim_range_left([bor]src, nln.start, nln.end);
+                    if (nlo >= nln.end or is_ini_comment_char(core::u8_to_int(src[nlo]), opts) or core::u8_to_int(src[nlo]) == 91) {
+                        break;
+                    };
+                    var nhi: int = strip_unquoted_comment([bor]src, nlo, nln.end, opts);
+                    val_str = val_str + "\n" + .str_from_bytes(core::bytes_slice([bor]src, nlo, nhi));
+                    vend = nhi;
+                    li = li + 1;
+                };
+            };
+
+            var val_sp: core::Span = core::span_make(vlo, .max(vlo, vend), ln.line_num, vlo - ln.start + 1);
+            var vid: int = ini_make_scalar([mut, bor]doc, val_str, is_quoted, val_sp, opts, [mut, bor]budget) || report;
+            ini_insert_value([mut, bor]doc, cur_sec, key, key_sp, vid, opts, [mut, bor]budget) || report;
+        };
+    };
+
+    return doc;
+};

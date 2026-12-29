@@ -1,0 +1,68 @@
+// RFC 4180 CSV and TSV DOM, streaming reader, and writer facade.
+
+use std: pkg = {"std"};
+use core: loc = {"../core"};
+
+typ[exp] CsvOpts: rec = {
+    delimiter: u8,
+    quote: u8,
+    has_header: bol,
+    trim_ws: bol,
+    allow_ragged: bol,
+    skip_empty_lines: bol,
+    comment: u8,
+    allow_bom: bol,
+    limits: core::Limits,
+};
+
+typ[exp] CsvRow: rec = {
+    fields: vec[str],
+    spans: vec[core::Span],
+    row_index: int,
+    line: int,
+};
+
+typ[exp] CsvTable: rec = {
+    headers: vec[str],
+    rows: vec[CsvRow],
+};
+
+typ[exp] CsvReader: rec = {
+    src: vec[u8],
+    pos: int,
+    line: int,
+    col: int,
+    row_index: int,
+    opts: CsvOpts,
+};
+
+fun[exp] opts_csv(): CsvOpts = {
+    return {
+        delimiter = core::to_u8(44),
+        quote = core::to_u8(34),
+        has_header = true,
+        trim_ws = false,
+        allow_ragged = false,
+        skip_empty_lines = true,
+        comment = core::to_u8(0),
+        allow_bom = true,
+        limits = core::limits_default(),
+    };
+};
+
+fun[exp] opts_tsv(): CsvOpts = {
+    var[mut] o: CsvOpts = opts_csv();
+    o.delimiter = core::to_u8(9);
+    return o;
+};
+
+fun[exp] reader_new(text: str, opts: CsvOpts): CsvReader = {
+    return {
+        src = .str_bytes(text),
+        pos = 0,
+        line = 1,
+        col = 1,
+        row_index = 0,
+        opts = opts,
+    };
+};
