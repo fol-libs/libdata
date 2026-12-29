@@ -127,7 +127,7 @@ pro resolve_alias(
         core::charge_node([mut, bor]st.budget, sp, name, .len(name) + 1) || report;
         return core::push_str(doc, "*" + name, sp, opts.limits.track_spans);
     };
-    // Clone from a snapshot of doc to avoid aliasing doc[bor] and doc[mut, bor] simultaneously.
+    // Snapshot doc and clone target subtree under alias budget.
     var snap: core::Doc = doc;
     var cloned: int = core::clone_subtree_budgeted(
         doc,

@@ -2,7 +2,7 @@
 
 ## Resource Budgets & DoS Protections
 
-All parsers, encoders, canonical binary codecs, and `deep_merge` accept `core::Limits`:
+All parsers, encoders, canonical binary codecs, `apply_patch_with_limits` / `apply_patch`, `merge_patch_with_limits`, and `deep_merge` accept `core::Limits`:
 
 | Limit Field | `limits_default()` | `limits_strict()` | `limits_luna()` | Error Kind |
 |---|---:|---:|---:|---|
@@ -17,9 +17,11 @@ All parsers, encoders, canonical binary codecs, and `deep_merge` accept `core::L
 
 ### Threat Mitigations
 
-- **Deep Nesting Stack Overflow:** Every recursive parser/writer/merger and the iterative `JsonReader` stack checks `depth < limits.max_depth` before descending (backed by `thm depth_step_bounded`).
+- **Deep Nesting Stack Overflow:** Every recursive parser/writer/merger, TOML dotted-key descent, and the iterative `JsonReader` stack checks `depth < limits.max_depth` before descending (backed by `thm depth_step_bounded`); internal tree helpers (`clone_subtree`, `doc_eq`, `sort_object_keys`, `merge_patch`, `diff`, JSONPath descendants) enforce hard recursion ceilings (`1024`).
 - **YAML Billion-Laughs & Cycles:** An `active_anchors` stack catches self-referential and nested cyclic aliases immediately (`ErrorKind::CyclicAlias`). Every node cloned by `*alias` is charged via `core::clone_subtree_budgeted(..., as_alias = true, ...)` against both `max_alias_expansions` and `max(4096, input_bytes * max_alias_ratio)` (`ErrorKind::LimitAlias`).
-- **UTF-8 & Surrogate Hardening:** Input bytes are validated via `core::validate_utf8` (rejecting overlong encodings, truncated sequences, CESU-8 surrogates, and scalars `> 0x10FFFF`). JSON/JSON5/YAML double-quoted `\uXXXX` escapes reject unpaired surrogates (`ErrorKind::InvalidUnicode`); TOML `\uXXXX`/`\UXXXXXXXX` forbids the entire surrogate range `0xD800..0xDFFF`.
+- **JSON Patch `copy` Bombs & Merge Expansion:** `merge::apply_patch_with_limits` (and `apply_patch` via `limits_default()`) and `merge::merge_patch_with_limits` clone subtrees through `core::clone_subtree_budgeted`, terminating exponential `copy` chains immediately with `ErrorKind::LimitNodes` or `ErrorKind::LimitBytes`.
+- **Canonical Binary & CSV Integrity:** `core::from_canonical_bytes` enforces `Limits` and rejects duplicate object keys (`ErrorKind::DuplicateKey`); `csv::parse_doc` rejects duplicate headers (`ErrorKind::DuplicateKey`) and charges all DOM scalar and container nodes against `Limits`.
+- **UTF-8 & Surrogate Hardening:** Input bytes are validated via `core::validate_utf8` (rejecting overlong encodings, truncated sequences, CESU-8 surrogates, and scalars `> 0x10FFFF`). JSON/JSON5/YAML/JSONPath `\uXXXX` escapes reject unpaired surrogates; TOML `\uXXXX`/`\UXXXXXXXX` forbids the entire surrogate range `0xD800..0xDFFF`; YAML writers escape C1 control characters (`U+0080..U+009F`), `U+2028`, `U+2029`, and `U+FEFF`.
 - **Sorting Pathology:** Key sorting uses non-recursive bottom-up `O(n log n)` merge sort (`sort_pairs_utf8` / `sort_pairs_utf16`) immune to quicksort worst-case inputs.
 
 ## Ecosystem Migration Guide

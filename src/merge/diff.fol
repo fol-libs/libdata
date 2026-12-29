@@ -83,7 +83,7 @@ fun diff_nodes(
                 i = i + 1;
             };
         };
-        // Emit trailing array removals in descending index order so indices stay valid on apply.
+        // Emit trailing array removals in descending index order.
         if (na > nb) {
             i = na - 1;
             while (i >= nb) {

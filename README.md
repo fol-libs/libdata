@@ -8,14 +8,14 @@ Pure-FOL (`fol 0.8.x`, `fol_model = "memo"`, zero external dependencies beyond b
 
 | Module | Scope |
 |---|---|
-| `libdata::core` | Arena `Doc`/`Node`/`Pair`, `Span` & per-key `key_span`, RFC 3339 `DateTime`, `Limits`/`Budget`, typed accessors, IEEE-754 shortest & RFC 8785 JCS float formatting, canonical binary codec, and 5 statically verified `thm` proofs. |
+| `libdata::core` | Arena `Doc`/`Node`/`Pair`, `Span` & per-key `key_span`, RFC 3339 `DateTime`, `Limits`/`Budget`, typed accessors (`get_key`, `num_cmp_int_flt`), IEEE-754 shortest & RFC 8785 JCS ES6 float formatting, canonical binary codec (`'b'`/`'D'` tags, dup-key rejection), and 5 `thm` proofs. |
 | `libdata::json` | Strict RFC 8259, JSONC, JSON5, compact/pretty/HTML-safe/RFC 8785 JCS writers, and O(1)-memory streaming `JsonReader` (`next_event`, `skip_value`). |
-| `libdata::toml` | Full TOML v1.0.0 parser (two-phase immutability arena, all 4 string forms, `0x`/`0o`/`0b` ints, all 4 RFC 3339 `DateTime` kinds, key/value spans) and section/inline emitter. |
-| `libdata::yaml` | YAML 1.2.2 Core Schema parser & multi-document streams (`---`/`...`), `|`/`>` block scalars with chomping & explicit indent, bounded `&anchor`/`*alias` expansion with cycle & billion-laughs guards, and safe emitter. |
-| `libdata::ini` | Sectioned & nested `[a.b]` INI parser/emitter with `;`/`#` comments, `=`/`:` delimiters, quoted values, line continuations, optional typed scalars, and all 4 `DupKeyPolicy` modes. |
-| `libdata::csv` | Character-level RFC 4180 streaming `CsvReader`, `CsvTable`, DOM `parse_doc`/`format_doc`, multiline quoted fields, ragged-row policy, and CSV/TSV minimal-quoting writers. |
-| `libdata::query` | RFC 6901 JSON Pointer (`pointer_get`/`set`/`remove`/`exists`/`escape`/`unescape`) and RFC 9535 simplified JSONPath (`path_compile`, `path_query`, `path_query_matches`, `query`). |
-| `libdata::merge` | RFC 7396 `merge_patch`, RFC 6902 atomic `apply_patch` (`patch_from_doc`/`patch_to_doc`), configurable `deep_merge` (4 `ArrayMerge` strategies), and structural `diff` / `diff_to_patch`. |
+| `libdata::toml` | Full TOML v1.0.0 parser (two-phase immutability arena with dotted-key depth bounds, all 4 string forms, `0x`/`0o`/`0b` ints, all 4 RFC 3339 `DateTime` kinds, key/value spans) and section/inline emitter. |
+| `libdata::yaml` | YAML 1.2.2 Core Schema parser (strict EOL/doc boundaries, collection tag validation `!!seq`/`!!map`, key anchors) & multi-document streams (`---`/`...`), `|`/`>` block scalars, bounded `&anchor`/`*alias` expansion, and C1/LS/PS/BOM-safe emitter. |
+| `libdata::ini` | Sectioned & nested `[a.b]` INI parser/emitter with `;`/`#` comments, `=`/`:` delimiters, quoted values, indent-aware continuations (`.gitconfig`-safe), optional typed scalars, and all 4 `DupKeyPolicy` modes. |
+| `libdata::csv` | Character-level RFC 4180 streaming `CsvReader`, `CsvTable`, DOM `parse_doc` (duplicate-header rejection & container budgeting), multiline quoted fields, ragged-row policy, and comment/`trim_ws`-safe CSV/TSV writers. |
+| `libdata::query` | RFC 6901 JSON Pointer (`pointer_get`/`set`/`remove`/`exists`/`escape`/`unescape`) and RFC 9535 JSONPath (`path_compile`, `path_query`, `path_query_matches`, `query`) with compound `&&`/`||`/`!`/`(...)` filters and `$..[...]` bracketed descendants. |
+| `libdata::merge` | RFC 7396 `merge_patch` / `merge_patch_with_limits`, RFC 6902 atomic `apply_patch` / `apply_patch_with_limits` (with §4.6 numeric equality), configurable `deep_merge` (4 `ArrayMerge` strategies), and structural `diff` / `diff_to_patch`. |
 | `libdata` (root) | Unified `detect_format`, `parse`, `parse_with_limits`, `format`, and `convert` across all 8 `core::Format` variants. |
 
 ## Installation
@@ -71,7 +71,7 @@ Every parser, writer, and merge operation accepts `core::Limits` (`limits_defaul
 
 - `max_depth` (`128` default): checked before every recursive/stack step (`ErrorKind::LimitDepth`).
 - `max_bytes` (`16 MiB`), `max_nodes` (`500,000`), `max_keys_per_object` (`65,536`), `max_encoded_bytes` (`64 MiB`).
-- `max_alias_expansions` (`1,000`) & `max_alias_ratio` (`100`): defeats YAML billion-laughs bombs (`ErrorKind::LimitAlias`) alongside active-stack cycle detection (`ErrorKind::CyclicAlias`).
+- `max_alias_expansions` (`1,000`) & `max_alias_ratio` (`100`): defeats YAML billion-laughs bombs (`ErrorKind::LimitAlias`) alongside active-stack cycle detection (`ErrorKind::CyclicAlias`); `apply_patch_with_limits` / `merge_patch_with_limits` defeat RFC 6902 `copy` bombs (`ErrorKind::LimitNodes` / `LimitBytes`).
 - Strict UTF-8 validation (`ErrorKind::InvalidUtf8`), UTF-16 surrogate pair enforcement (`ErrorKind::InvalidUnicode`), and optional `track_spans = false` for bulk ingestion.
 
 ## Commands

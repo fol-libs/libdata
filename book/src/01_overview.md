@@ -24,7 +24,7 @@ src/core/          Canonical types (Doc, Node, Pair, Span, DateTime, Limits,
  ├── src/yaml/     YAML 1.2.2 Core Schema single/multi-doc parser & emitter
  ├── src/ini/      Sectioned/nested INI parser & emitter
  ├── src/csv/      RFC 4180 CSV/TSV streaming CsvReader, CsvTable & DOM
- ├── src/query/    RFC 6901 JSON Pointer & RFC 9535 simplified JSONPath
+ ├── src/query/    RFC 6901 JSON Pointer & RFC 9535 JSONPath (compound filters, $..[...])
  └── src/merge/    RFC 7396 Merge Patch, RFC 6902 JSON Patch, deep_merge, diff
  ▲                 (src/merge/ imports ../core and ../query acyclically)
 src/lib.fol        Re-exports all 8 submodules via `use[exp]` + unified facade

@@ -32,10 +32,10 @@ Every `Span { start, end, line, col }` uses 0-based byte offsets (`[start, end)`
 
 Read accessors are pure `fun[exp]` routines borrowing `doc[bor]: Doc`:
 
-- Lookup: `kind_of`, `span_of`, `len_of`, `is_null`, `get_key`, `has_key`, `keys_of`, `key_span_of`, `get_at`.
+- Lookup: `kind_of`, `span_of`, `len_of`, `is_null`, `get_key` (named `get_key` because FOL `0.8.x` reserves `get` as a keyword), `has_key`, `keys_of`, `key_span_of`, `get_at`.
 - Typed extraction on any node ID: `as_bool`, `as_int`, `as_flt` (strict `KIND_FLT` only), `as_number` (widens `KIND_INT` or accepts `KIND_FLT`), `as_str`, `as_raw_bytes`, `as_datetime`, `as_array`, `as_object`.
 - Object-field convenience getters: `get_bool`, `get_int`, `get_flt`, `get_number`, `get_str`, `get_datetime`, `get_array`, `get_object`.
-- Structural equality: `core::doc_eq([bor]a, aid, [bor]b, bid)` (order-independent on object keys).
+- Structural equality & exact numeric comparison: `core::doc_eq([bor]a, aid, [bor]b, bid)` (order-independent on object keys, duplicate-key safe, depth-guarded at `1024`) and `core::num_cmp_int_flt(iv, fv)` (exact mathematical comparison between `i64` and `f64` with zero precision loss above `2^53`).
 
 Arena builders and mutators are `pro[exp]` routines taking `doc[mut, bor]: Doc`:
 
@@ -45,9 +45,10 @@ Arena builders and mutators are `pro[exp]` routines taking `doc[mut, bor]: Doc`:
 
 ## Numbers, DateTimes & Canonical Binary Codec
 
-- **Numbers (`src/core/number.fol`):** `parse_i64_radix` and `parse_i64_strict` handle exact `i64::MIN` (`-9223372036854775808`) without overflow. `fmt_float_text` and `fmt_float_jcs` produce bit-verified shortest IEEE-754 decimal strings across subnormals (`5e-324`), normal boundaries (`2.2250738585072014e-308`, `1.7976931348623157e308`), and `-0.0`.
+- **Numbers (`src/core/number.fol`):** `parse_i64_radix` and `parse_i64_strict` handle exact `i64::MIN` (`-9223372036854775808`) without overflow. `fmt_float_text` and `fmt_float_jcs` binary-search the exact 18-digit IEEE-754 significand interval (with 1:2 power-of-2 weighting and ES6 round-half-to-even tie-breaking) to emit bit-verified shortest decimal strings across subnormals (`5e-324`), normal boundaries (`2.2250738585072014e-308`, `1.7976931348623157e+308`), and `-0.0`, while guarding non-finite values (`NaN`, `Infinity`, `-Infinity`).
 - **RFC 3339 DateTimes (`src/core/datetime.fol`):** `datetime_parse`, `datetime_validate`, `datetime_format`, and `datetime_eq` cover `OffsetDateTime`, `LocalDateTime`, `LocalDate`, and `LocalTime` with Gregorian leap-year rules (`2024-02-29` and `2000-02-29` valid; `2023-02-29` and `2100-02-29` rejected), leap second `60`, nanosecond precision (`0..999_999_999`), and offsets `-1439..1439`.
-- **Canonical Binary (`src/core/canonical.fol`):** `to_canonical_bytes` and `from_canonical_bytes` encode all 8 node kinds (including `KIND_DATETIME`, raw non-UTF-8 byte strings, and deterministically sorted object keys) under `core::Limits`.
+- **Canonical Binary (`src/core/canonical.fol`):** `to_canonical_bytes` and `from_canonical_bytes` encode all 8 node kinds using compact tagged framing (`n`, `t`, `f`, `i<dec>;`, `d<hex64>;`, `s<len>:<utf8>`, `b<len>:<raw_bytes>`, `D<rfc3339>;`, `l...e`, `m...e` with deterministically sorted object keys) under `core::Limits`, rejecting duplicate object keys with `ErrorKind::DuplicateKey`.
+- **UTF-8 Code-Point Spans (`src/core/text.fol`):** `line_col_at` advances columns by UTF-8 code points rather than raw bytes.
 
 ## Formal `thm` Invariants
 

@@ -56,19 +56,22 @@ local function report(path)
   local stat = oslo.fs.stat(path)
   if not stat then return end
   local megabytes = ("%.2f MB"):format(stat.size / 1048576)
+  local is_archive = path:match("%.a$") ~= nil
 
   print("")
   print(oslo.ui.title(("%s %s   %s"):format(NAME, VERSION, megabytes)))
-  line("binary", path)
+  line(is_archive and "library" or "binary", path)
   line("size", megabytes .. dim("   " .. grouped(stat.size) .. " bytes"))
 
-  local kind = linkage(path)
-  if kind == "static" then
-    line("linking", oslo.ui.style("✓ static", { fg = "green" }) ..
-                    dim("   no runtime dependencies"))
-  elseif kind == "dynamic" then
-    line("linking", oslo.ui.style("dynamic", { fg = "yellow" }) ..
-                    dim("   needs a matching libc on the target machine"))
+  if not is_archive then
+    local kind = linkage(path)
+    if kind == "static" then
+      line("linking", oslo.ui.style("✓ static", { fg = "green" }) ..
+                      dim("   no runtime dependencies"))
+    elseif kind == "dynamic" then
+      line("linking", oslo.ui.style("dynamic", { fg = "yellow" }) ..
+                      dim("   needs a matching libc on the target machine"))
+    end
   end
   print("")
 end
@@ -79,7 +82,7 @@ end
 
 local function fol_sources()
   local cmd = { "find", "build.fol" }
-  for _, dir in ipairs({ "src", "cmd", "examples", "test" }) do
+  for _, dir in ipairs({ "src", "examples", "test" }) do
     if oslo.fs.stat(dir .. "/") then
       cmd[#cmd + 1] = dir
     end
@@ -176,28 +179,13 @@ make.recipe{
 
 make.recipe{
   name = "build",
-  desc = "the binary",
+  desc = "the static library",
   run = function()
     sh.fol("code", "--profile", PROFILE, "build")
-    report(".fol/install/bin/" .. NAME)
+    report(".fol/install/lib/lib" .. NAME .. ".a")
   end,
 }
 make.alias("b", "build")
-
-make.recipe{
-  name = "run",
-  desc = "run it: bare words pass through, flags go in --args",
-  params = { { "--args", desc = "a quoted argument string, for arguments starting with a dash" } },
-  run = function(a)
-    local argv = { "code", "run", "--" }
-    for _, word in ipairs(a.rest or {}) do argv[#argv + 1] = word end
-    if type(a.args) == "string" then
-      for word in a.args:gmatch("%S+") do argv[#argv + 1] = word end
-    end
-    sh.fol(table.unpack(argv))
-  end,
-}
-make.alias("r", "run")
 
 make.recipe{
   name = "test",
@@ -258,19 +246,20 @@ make.alias("c", "compile")
 
 make.recipe{
   name = "install",
-  desc = "put the binary in $PREFIX/bin",
+  desc = "put the static library in $PREFIX/lib",
   deps = { "build" },
   run = function()
-    sh.install("-d", PREFIX .. "/bin")
-    sh.install("-m", "0755", ".fol/install/bin/" .. NAME, PREFIX .. "/bin/" .. NAME)
-    print("installed -> " .. PREFIX .. "/bin/" .. NAME)
+    local lib = "lib" .. NAME .. ".a"
+    sh.install("-d", PREFIX .. "/lib")
+    sh.install("-m", "0644", ".fol/install/lib/" .. lib, PREFIX .. "/lib/" .. lib)
+    print("installed -> " .. PREFIX .. "/lib/" .. lib)
   end,
 }
 
 make.recipe{
   name = "uninstall",
-  desc = "take it back out of $PREFIX/bin",
-  run = function() sh.rm("-f", PREFIX .. "/bin/" .. NAME) end,
+  desc = "take the static library back out of $PREFIX/lib",
+  run = function() sh.rm("-f", PREFIX .. "/lib/lib" .. NAME .. ".a") end,
 }
 
 make.recipe{ name = "verify", desc = "the whole local gate", deps = { "fmt-check", "check", "test" } }
