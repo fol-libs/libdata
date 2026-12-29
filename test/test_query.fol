@@ -1,0 +1,156 @@
+// Conformance tests for libdata::query (RFC 6901 JSON Pointer and RFC 9535 JSONPath).
+
+pro expect_query(label: str, ok: bol): int = {
+    if (ok) {
+        std::io::echo_str("ok   " + label);
+        return 0;
+    };
+    std::io::echo_str("FAIL " + label);
+    return 1;
+};
+
+pro test_rfc6901_pointer(): int = {
+    var[mut] bad: int = 0;
+
+    // Official RFC 6901 Section 5 document and all 12 vectors.
+    var rfc_json: str =
+    "{" +
+    "\"foo\": [\"bar\", \"baz\"]," +
+    "\"\": 0," +
+    "\"a/b\": 1," +
+    "\"c%d\": 2," +
+    "\"e^f\": 3," +
+    "\"g|h\": 4," +
+    "\"i\\\\j\": 5," +
+    "\"k\\\"l\": 6," +
+    "\" \": 7," +
+    "\"m~n\": 8" +
+    "}";
+    var doc: libdata::core::Doc = libdata::json::parse(rfc_json) || on(_e) { return bad + 1; };
+
+    var p_root: int = libdata::query::pointer_get([bor]doc, doc.root, "") || on(_e) { return bad + 1; };
+    bad = bad + expect_query("rfc6901: '' returns root", p_root == doc.root);
+
+    var p_foo: int = libdata::query::pointer_get([bor]doc, doc.root, "/foo") || on(_e) { return bad + 1; };
+    bad = bad + expect_query("rfc6901: '/foo' len 2", libdata::core::len_of([bor]doc, p_foo) == 2);
+
+    var p_foo0: int = libdata::query::pointer_get([bor]doc, doc.root, "/foo/0") || on(_e) { return bad + 1; };
+    var[mut] s_foo0: str = "";
+    when(libdata::core::as_str([bor]doc, p_foo0)) { on(s) { s_foo0 = s; } * {} };
+    bad = bad + expect_query("rfc6901: '/foo/0' == 'bar'", s_foo0 == "bar");
+
+    var p_empty: int = libdata::query::pointer_get([bor]doc, doc.root, "/") || on(_e) { return bad + 1; };
+    var p_ab: int = libdata::query::pointer_get([bor]doc, doc.root, "/a~1b") || on(_e) { return bad + 1; };
+    var p_cd: int = libdata::query::pointer_get([bor]doc, doc.root, "/c%d") || on(_e) { return bad + 1; };
+    var p_ef: int = libdata::query::pointer_get([bor]doc, doc.root, "/e^f") || on(_e) { return bad + 1; };
+    var p_gh: int = libdata::query::pointer_get([bor]doc, doc.root, "/g|h") || on(_e) { return bad + 1; };
+    var p_ij: int = libdata::query::pointer_get([bor]doc, doc.root, "/i\\j") || on(_e) { return bad + 1; };
+    var p_kl: int = libdata::query::pointer_get([bor]doc, doc.root, "/k\"l") || on(_e) { return bad + 1; };
+    var p_sp: int = libdata::query::pointer_get([bor]doc, doc.root, "/ ") || on(_e) { return bad + 1; };
+    var p_mn: int = libdata::query::pointer_get([bor]doc, doc.root, "/m~0n") || on(_e) { return bad + 1; };
+
+    var[mut] v0: int = 0 - 1;
+    var[mut] v1: int = 0 - 1;
+    var[mut] v2: int = 0 - 1;
+    var[mut] v3: int = 0 - 1;
+    var[mut] v4: int = 0 - 1;
+    var[mut] v5: int = 0 - 1;
+    var[mut] v6: int = 0 - 1;
+    var[mut] v7: int = 0 - 1;
+    var[mut] v8: int = 0 - 1;
+    when(libdata::core::as_int([bor]doc, p_empty)) { on(v) { v0 = v; } * {} };
+    when(libdata::core::as_int([bor]doc, p_ab)) { on(v) { v1 = v; } * {} };
+    when(libdata::core::as_int([bor]doc, p_cd)) { on(v) { v2 = v; } * {} };
+    when(libdata::core::as_int([bor]doc, p_ef)) { on(v) { v3 = v; } * {} };
+    when(libdata::core::as_int([bor]doc, p_gh)) { on(v) { v4 = v; } * {} };
+    when(libdata::core::as_int([bor]doc, p_ij)) { on(v) { v5 = v; } * {} };
+    when(libdata::core::as_int([bor]doc, p_kl)) { on(v) { v6 = v; } * {} };
+    when(libdata::core::as_int([bor]doc, p_sp)) { on(v) { v7 = v; } * {} };
+    when(libdata::core::as_int([bor]doc, p_mn)) { on(v) { v8 = v; } * {} };
+    bad = bad + expect_query(
+        "rfc6901: all 9 remaining section 5 vectors (0..8)",
+        v0 == 0 and v1 == 1 and v2 == 2 and v3 == 3 and v4 == 4 and v5 == 5 and v6 == 6 and v7 == 7 and v8 == 8,
+    );
+
+    // ~01 unescapes to ~1 (NOT /), and invalid escapes / leading zeros rejected.
+    var u01: str = libdata::query::pointer_unescape("~01") || on(_e) { return bad + 1; };
+    bad = bad + expect_query("rfc6901: ~01 unescapes to ~1", u01 == "~1" and libdata::query::pointer_escape("a/b~c") == "a~1b~0c");
+    bad = bad + expect_query("rfc6901: leading zero /foo/01 rejected", not libdata::query::pointer_exists([bor]doc, doc.root, "/foo/01"));
+    bad = bad + expect_query("rfc6901: /foo/- rejected on read", not libdata::query::pointer_exists([bor]doc, doc.root, "/foo/-"));
+
+    // pointer_set (including /- append) and pointer_remove.
+    var[mut] mdoc: libdata::core::Doc = libdata::json::parse("{\"arr\":[1,2]}") || on(_e) { return bad + 1; };
+    var v3_id: int = libdata::core::add_int([mut, bor]mdoc, 3, libdata::core::span_empty());
+    mdoc.root = libdata::query::pointer_set([mut, bor]mdoc, mdoc.root, "/arr/-", v3_id) || on(_e) { return bad + 1; };
+    var v9_id: int = libdata::core::add_int([mut, bor]mdoc, 9, libdata::core::span_empty());
+    mdoc.root = libdata::query::pointer_set([mut, bor]mdoc, mdoc.root, "/arr/1", v9_id) || on(_e) { return bad + 1; };
+    var rem_id: int = libdata::query::pointer_remove([mut, bor]mdoc, mdoc.root, "/arr/0") || on(_e) { return bad + 1; };
+    var[mut] rem_v: int = 0;
+    when(libdata::core::as_int([bor]mdoc, rem_id)) { on(v) { rem_v = v; } * {} };
+    var arr_id: int = libdata::core::get_key([bor]mdoc, mdoc.root, "arr");
+    var a0_id: int = libdata::core::get_at([bor]mdoc, arr_id, 0);
+    var[mut] a0_v: int = 0;
+    when(libdata::core::as_int([bor]mdoc, a0_id)) { on(v) { a0_v = v; } * {} };
+    bad = bad + expect_query("rfc6901: pointer_set (/- append + replace) & pointer_remove", rem_v == 1 and a0_v == 9 and libdata::core::len_of([bor]mdoc, arr_id) == 2);
+
+    return bad;
+};
+
+pro test_rfc9535_jsonpath(): int = {
+    var[mut] bad: int = 0;
+
+    var store_json: str =
+    "{\"store\":{\"book\":[" +
+    "{\"category\":\"reference\",\"author\":\"Nigel Rees\",\"price\":8.95}," +
+    "{\"category\":\"fiction\",\"author\":\"Evelyn Waugh\",\"price\":12.99}," +
+    "{\"category\":\"fiction\",\"author\":\"Herman Melville\",\"isbn\":\"0-553-21311-3\",\"price\":8.99}," +
+    "{\"category\":\"fiction\",\"author\":\"J. R. R. Tolkien\",\"isbn\":\"0-395-19395-8\",\"price\":22.99}" +
+    "],\"bicycle\":{\"color\":\"red\",\"price\":399}}}";
+
+    var doc: libdata::core::Doc = libdata::json::parse(store_json) || on(_e) { return bad + 1; };
+
+    // $.store.book[*].author -> 4 authors.
+    var authors: vec[int] = libdata::query::query([bor]doc, doc.root, "$.store.book[*].author") || on(_e) { return bad + 1; };
+    bad = bad + expect_query("jsonpath: $.store.book[*].author count == 4", .len(authors) == 4);
+
+    // $..price -> 5 prices (4 books + bicycle).
+    var prices: vec[int] = libdata::query::query([bor]doc, doc.root, "$..price") || on(_e) { return bad + 1; };
+    bad = bad + expect_query("jsonpath: $..price count == 5", .len(prices) == 5);
+
+    // $..book[-1].author -> J. R. R. Tolkien.
+    var last_a: vec[int] = libdata::query::query([bor]doc, doc.root, "$..book[-1].author") || on(_e) { return bad + 1; };
+    var[mut] last_s: str = "";
+    if (.len(last_a) == 1) {
+        when(libdata::core::as_str([bor]doc, last_a[0])) { on(s) { last_s = s; } * {} };
+    };
+    bad = bad + expect_query("jsonpath: $..book[-1].author", last_s == "J. R. R. Tolkien");
+
+    // Slice [0:2] and reverse slice [::-1].
+    var sl: vec[int] = libdata::query::query([bor]doc, doc.root, "$.store.book[0:2]") || on(_e) { return bad + 1; };
+    var rev: vec[int] = libdata::query::query([bor]doc, doc.root, "$.store.book[::-1].author") || on(_e) { return bad + 1; };
+    var[mut] rev0: str = "";
+    if (.len(rev) == 4) {
+        when(libdata::core::as_str([bor]doc, rev[0])) { on(s) { rev0 = s; } * {} };
+    };
+    bad = bad + expect_query("jsonpath: slice [0:2] and reverse [::-1]", .len(sl) == 2 and rev0 == "J. R. R. Tolkien");
+
+    // Filters: category == 'fiction', price < 10, and existence ?@.isbn.
+    var fict: vec[int] = libdata::query::query([bor]doc, doc.root, "$..book[?@.category == 'fiction']") || on(_e) { return bad + 1; };
+    var cheap: vec[int] = libdata::query::query([bor]doc, doc.root, "$..book[?@.price < 10]") || on(_e) { return bad + 1; };
+    var has_isbn: vec[int] = libdata::query::query([bor]doc, doc.root, "$..book[?@.isbn]") || on(_e) { return bad + 1; };
+    bad = bad + expect_query("jsonpath: filters ==, <, exists", .len(fict) == 3 and .len(cheap) == 2 and .len(has_isbn) == 2);
+
+    // path_query_matches normalized RFC 6901 pointer.
+    var jp: libdata::query::JsonPath = libdata::query::path_compile("$.store.book[2].isbn") || on(_e) { return bad + 1; };
+    var ms: vec[libdata::query::QueryMatch] = libdata::query::path_query_matches([bor]doc, doc.root, [bor]jp);
+    bad = bad + expect_query("jsonpath: normalized RFC 6901 pointer", .len(ms) == 1 and ms[0].pointer == "/store/book/2/isbn");
+
+    return bad;
+};
+
+pro test_query_all(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_rfc6901_pointer();
+    bad = bad + test_rfc9535_jsonpath();
+    return bad;
+};

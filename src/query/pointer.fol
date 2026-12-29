@@ -1,0 +1,290 @@
+// RFC 6901 JSON Pointer parsing, escaping, lookup, insertion, update, and removal.
+
+// Escape a reference token: '~' -> '~0', '/' -> '~1'.
+fun[exp] pointer_escape(token: str): str = {
+    var b: vec[u8] = .str_bytes(token);
+    var n: int = .len(b);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 126) {
+            out.push(core::to_u8(126));
+            out.push(core::to_u8(48));
+        } else if (c == 47) {
+            out.push(core::to_u8(126));
+            out.push(core::to_u8(49));
+        } else {
+            out.push(b[i]);
+        };
+        i = i + 1;
+    };
+    return .str_from_bytes([mov]out);
+};
+
+// Unescape a reference token in a single pass (~1 -> /, ~0 -> ~), rejecting invalid ~ escapes.
+fun[exp] pointer_unescape(token: str): str / core::DataError = {
+    var b: vec[u8] = .str_bytes(token);
+    var n: int = .len(b);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 126) {
+            if (i + 1 >= n) {
+                report core::make_error(core::ErrorKind::InvalidPointer, core::span_empty(), token, "dangling '~' in JSON Pointer");
+            };
+            var nxt: int = core::u8_to_int(b[i + 1]);
+            if (nxt == 48) {
+                out.push(core::to_u8(126));
+                i = i + 2;
+            } else if (nxt == 49) {
+                out.push(core::to_u8(47));
+                i = i + 2;
+            } else {
+                report core::make_error(core::ErrorKind::InvalidPointer, core::span_empty(), token, "invalid '~' escape in JSON Pointer");
+            };
+        } else {
+            out.push(b[i]);
+            i = i + 1;
+        };
+    };
+    return .str_from_bytes([mov]out);
+};
+
+fun[exp] pointer_parse(ptr: str): vec[str] / core::DataError = {
+    var n: int = .len(ptr);
+    var[mut] out: vec[str] = {};
+    if (n == 0) { return out; };
+    if (std::strn::byte_at(ptr, 0) != 47) {
+        report core::make_error(core::ErrorKind::InvalidPointer, core::span_empty(), ptr, "non-empty JSON Pointer must start with '/'");
+    };
+    var b: vec[u8] = .str_bytes(ptr);
+    var[mut] seg_start: int = 1;
+    var[mut] i: int = 1;
+    while (i <= n) {
+        if (i == n or core::u8_to_int(b[i]) == 47) {
+            var raw: str = .str_from_bytes(core::bytes_slice([bor]b, seg_start, i));
+            var tok: str = pointer_unescape(raw) || report;
+            out.push(tok);
+            seg_start = i + 1;
+        };
+        i = i + 1;
+    };
+    return out;
+};
+
+// Parse strict RFC 6901 array index: "0" or [1-9][0-9]*.
+fun[exp] pointer_parse_index(tok: str): opt[int] = {
+    var n: int = .len(tok);
+    if (n == 0) { return nil; };
+    if (n == 1 and std::strn::byte_at(tok, 0) == 48) { return 0; };
+    if (std::strn::byte_at(tok, 0) == 48) { return nil; };
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = std::strn::byte_at(tok, i);
+        if (c < 48 or c > 57) { return nil; };
+        i = i + 1;
+    };
+    return core::parse_i64_strict(tok);
+};
+
+fun[exp] pointer_get(doc[bor]: core::Doc, root: int, ptr: str): int / core::DataError = {
+    var tokens: vec[str] = pointer_parse(ptr) || report;
+    var tn: int = .len(tokens);
+    var[mut] cur: int = root;
+    var[mut] i: int = 0;
+    while (i < tn) {
+        var tok: str = tokens[i];
+        var k: int = core::kind_of(doc, cur);
+        if (k == core::KIND_OBJECT) {
+            var nxt: int = core::get_key(doc, cur, tok);
+            if (nxt < 0) {
+                report core::make_error(core::ErrorKind::KeyNotFound, core::span_of(doc, cur), ptr, "key not found: " + tok);
+            };
+            cur = nxt;
+        } else if (k == core::KIND_ARRAY) {
+            when(pointer_parse_index(tok)) {
+                on(idx) {
+                    var nxt: int = core::get_at(doc, cur, idx);
+                    if (nxt < 0) {
+                        report core::make_error(core::ErrorKind::IndexOutOfBounds, core::span_of(doc, cur), ptr, "array index out of bounds: " + tok);
+                    };
+                    cur = nxt;
+                }
+                * {
+                    report core::make_error(core::ErrorKind::InvalidPointer, core::span_of(doc, cur), ptr, "invalid array index in JSON Pointer: " + tok);
+                }
+            };
+        } else {
+            report core::make_error(core::ErrorKind::TypeMismatch, core::span_of(doc, cur), ptr, "cannot index into non-container node");
+        };
+        i = i + 1;
+    };
+    return cur;
+};
+
+fun[exp] pointer_exists(doc[bor]: core::Doc, root: int, ptr: str): bol = {
+    var _id: int = pointer_get(doc, root, ptr) || on(_e) { return false; };
+    return true;
+};
+
+// Walk all tokens except the last, returning the parent container node id.
+fun resolve_parent(doc[bor]: core::Doc, root: int, tokens[bor]: vec[str], ptr: str): int / core::DataError = {
+    var tn: int = .len(tokens);
+    var[mut] cur: int = root;
+    var[mut] i: int = 0;
+    while (i < tn - 1) {
+        var tok: str = tokens[i];
+        var k: int = core::kind_of(doc, cur);
+        if (k == core::KIND_OBJECT) {
+            var nxt: int = core::get_key(doc, cur, tok);
+            if (nxt < 0) {
+                report core::make_error(core::ErrorKind::KeyNotFound, core::span_of(doc, cur), ptr, "parent key not found: " + tok);
+            };
+            cur = nxt;
+        } else if (k == core::KIND_ARRAY) {
+            when(pointer_parse_index(tok)) {
+                on(idx) {
+                    var nxt: int = core::get_at(doc, cur, idx);
+                    if (nxt < 0) {
+                        report core::make_error(core::ErrorKind::IndexOutOfBounds, core::span_of(doc, cur), ptr, "parent array index out of bounds: " + tok);
+                    };
+                    cur = nxt;
+                }
+                * {
+                    report core::make_error(core::ErrorKind::InvalidPointer, core::span_of(doc, cur), ptr, "invalid parent array index: " + tok);
+                }
+            };
+        } else {
+            report core::make_error(core::ErrorKind::TypeMismatch, core::span_of(doc, cur), ptr, "parent node is not a container");
+        };
+        i = i + 1;
+    };
+    return cur;
+};
+
+// Set or append a value at JSON Pointer ptr (replaces existing array element, appends on '-').
+pro[exp] pointer_set(doc[mut, bor]: core::Doc, root: int, ptr: str, val_id: int): int / core::DataError = {
+    if (.len(ptr) == 0) { return val_id; };
+    var tokens: vec[str] = pointer_parse(ptr) || report;
+    var parent_id: int = resolve_parent([bor]doc, root, [bor]tokens, ptr) || report;
+    var last: str = tokens[.len(tokens) - 1];
+    var pk: int = core::kind_of([bor]doc, parent_id);
+    if (pk == core::KIND_OBJECT) {
+        core::object_set(doc, parent_id, last, core::span_empty(), val_id) || report;
+        return root;
+    };
+    if (pk == core::KIND_ARRAY) {
+        if (last == "-") {
+            core::array_push(doc, parent_id, val_id) || report;
+            return root;
+        };
+        when(pointer_parse_index(last)) {
+            on(idx) {
+                var arr_len: int = core::len_of([bor]doc, parent_id);
+                if (idx == arr_len) {
+                    core::array_push(doc, parent_id, val_id) || report;
+                    return root;
+                };
+                if (idx < 0 or idx > arr_len) {
+                    report core::make_error(core::ErrorKind::IndexOutOfBounds, core::span_of([bor]doc, parent_id), ptr, "array index out of bounds");
+                };
+                var[mut] nd: core::Node = doc.nodes[parent_id];
+                nd.items[idx] = val_id;
+                doc.nodes[parent_id] = [mov]nd;
+                return root;
+            }
+            * {
+                report core::make_error(core::ErrorKind::InvalidPointer, core::span_of([bor]doc, parent_id), ptr, "invalid array index: " + last);
+            }
+        };
+    };
+    report core::make_error(core::ErrorKind::TypeMismatch, core::span_of([bor]doc, parent_id), ptr, "cannot set field on non-container");
+};
+
+// RFC 6902 'add' insertion: inserts into array at 0..=len (shifting right) or appends on '-'.
+pro[exp] pointer_insert_at(doc[mut, bor]: core::Doc, root: int, ptr: str, val_id: int): int / core::DataError = {
+    if (.len(ptr) == 0) { return val_id; };
+    var tokens: vec[str] = pointer_parse(ptr) || report;
+    var parent_id: int = resolve_parent([bor]doc, root, [bor]tokens, ptr) || report;
+    var last: str = tokens[.len(tokens) - 1];
+    var pk: int = core::kind_of([bor]doc, parent_id);
+    if (pk == core::KIND_OBJECT) {
+        core::object_set(doc, parent_id, last, core::span_empty(), val_id) || report;
+        return root;
+    };
+    if (pk == core::KIND_ARRAY) {
+        if (last == "-") {
+            core::array_push(doc, parent_id, val_id) || report;
+            return root;
+        };
+        when(pointer_parse_index(last)) {
+            on(idx) {
+                var arr_len: int = core::len_of([bor]doc, parent_id);
+                if (idx < 0 or idx > arr_len) {
+                    report core::make_error(core::ErrorKind::IndexOutOfBounds, core::span_of([bor]doc, parent_id), ptr, "array insert index out of bounds");
+                };
+                var old_nd: core::Node = doc.nodes[parent_id];
+                var[mut] next_items: vec[int] = {};
+                var[mut] i: int = 0;
+                while (i < idx) { next_items.push(old_nd.items[i]); i = i + 1; };
+                next_items.push(val_id);
+                while (i < arr_len) { next_items.push(old_nd.items[i]); i = i + 1; };
+                var[mut] upd: core::Node = old_nd;
+                upd.items = [mov]next_items;
+                doc.nodes[parent_id] = [mov]upd;
+                return root;
+            }
+            * {
+                report core::make_error(core::ErrorKind::InvalidPointer, core::span_of([bor]doc, parent_id), ptr, "invalid array insert index: " + last);
+            }
+        };
+    };
+    report core::make_error(core::ErrorKind::TypeMismatch, core::span_of([bor]doc, parent_id), ptr, "cannot insert into non-container");
+};
+
+// Remove value at JSON Pointer ptr and return the removed node id.
+pro[exp] pointer_remove(doc[mut, bor]: core::Doc, root: int, ptr: str): int / core::DataError = {
+    if (.len(ptr) == 0) {
+        report core::make_error(core::ErrorKind::InvalidPointer, core::span_empty(), ptr, "cannot remove document root");
+    };
+    var tokens: vec[str] = pointer_parse(ptr) || report;
+    var parent_id: int = resolve_parent([bor]doc, root, [bor]tokens, ptr) || report;
+    var last: str = tokens[.len(tokens) - 1];
+    var pk: int = core::kind_of([bor]doc, parent_id);
+    if (pk == core::KIND_OBJECT) {
+        var old_val: int = core::get_key([bor]doc, parent_id, last);
+        if (old_val < 0) {
+            report core::make_error(core::ErrorKind::KeyNotFound, core::span_of([bor]doc, parent_id), ptr, "key not found: " + last);
+        };
+        var _rem: bol = core::object_remove(doc, parent_id, last) || report;
+        return old_val;
+    };
+    if (pk == core::KIND_ARRAY) {
+        when(pointer_parse_index(last)) {
+            on(idx) {
+                var arr_len: int = core::len_of([bor]doc, parent_id);
+                if (idx < 0 or idx >= arr_len) {
+                    report core::make_error(core::ErrorKind::IndexOutOfBounds, core::span_of([bor]doc, parent_id), ptr, "array remove index out of bounds");
+                };
+                var old_nd: core::Node = doc.nodes[parent_id];
+                var old_val: int = old_nd.items[idx];
+                var[mut] next_items: vec[int] = {};
+                var[mut] i: int = 0;
+                while (i < arr_len) {
+                    if (i != idx) { next_items.push(old_nd.items[i]); };
+                    i = i + 1;
+                };
+                var[mut] upd: core::Node = old_nd;
+                upd.items = [mov]next_items;
+                doc.nodes[parent_id] = [mov]upd;
+                return old_val;
+            }
+            * {
+                report core::make_error(core::ErrorKind::InvalidPointer, core::span_of([bor]doc, parent_id), ptr, "invalid array remove index: " + last);
+            }
+        };
+    };
+    report core::make_error(core::ErrorKind::TypeMismatch, core::span_of([bor]doc, parent_id), ptr, "cannot remove from non-container");
+};

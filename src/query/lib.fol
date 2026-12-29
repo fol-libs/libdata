@@ -1,0 +1,4 @@
+// RFC 6901 JSON Pointer and RFC 9535 simplified JSONPath query facade.
+
+use std: pkg = {"std"};
+use core: loc = {"../core"};

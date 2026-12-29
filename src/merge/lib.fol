@@ -1,0 +1,5 @@
+// RFC 7396 Merge Patch, RFC 6902 JSON Patch, configurable deep merge, and structural diff facade.
+
+use std: pkg = {"std"};
+use core: loc = {"../core"};
+use query: loc = {"../query"};

@@ -1,0 +1,136 @@
+// Structural diff engine and minimal RFC 6902 JSON Patch generator.
+
+typ[exp] DiffKind: ent = {
+    con Added;
+    con Removed;
+    con Replaced;
+};
+
+typ[exp] DiffEntry: rec = {
+    kind: DiffKind,
+    pointer: str,
+    old_id: int,
+    new_id: int,
+};
+
+fun diff_nodes(
+    a[bor]: core::Doc,
+    aid: int,
+    b[bor]: core::Doc,
+    bid: int,
+    ptr: str,
+): vec[DiffEntry] = {
+    var[mut] out: vec[DiffEntry] = {};
+    if (core::doc_eq(a, aid, b, bid)) { return out; };
+    var ka: int = core::kind_of(a, aid);
+    var kb: int = core::kind_of(b, bid);
+
+    if (ka == core::KIND_OBJECT and kb == core::KIND_OBJECT) {
+        var na: int = .len(a.nodes[aid].pairs);
+        var[mut] i: int = 0;
+        while (i < na) {
+            var k: str = a.nodes[aid].pairs[i].key;
+            var av: int = a.nodes[aid].pairs[i].val;
+            var bv: int = core::get_key(b, bid, k);
+            var cptr: str = ptr + "/" + query::pointer_escape(k);
+            if (bv < 0) {
+                var e: DiffEntry = { kind = DiffKind::Removed, pointer = cptr, old_id = av, new_id = core::none_id() };
+                out.push([mov]e);
+            } else {
+                var sub: vec[DiffEntry] = diff_nodes(a, av, b, bv, cptr);
+                var sn: int = .len(sub);
+                var[mut] si: int = 0;
+                while (si < sn) { out.push(sub[si]); si = si + 1; };
+            };
+            i = i + 1;
+        };
+        var nb: int = .len(b.nodes[bid].pairs);
+        i = 0;
+        while (i < nb) {
+            var k: str = b.nodes[bid].pairs[i].key;
+            if (not core::has_key(a, aid, k)) {
+                var cptr: str = ptr + "/" + query::pointer_escape(k);
+                var e: DiffEntry = { kind = DiffKind::Added, pointer = cptr, old_id = core::none_id(), new_id = b.nodes[bid].pairs[i].val };
+                out.push([mov]e);
+            };
+            i = i + 1;
+        };
+        return out;
+    };
+
+    if (ka == core::KIND_ARRAY and kb == core::KIND_ARRAY) {
+        var na: int = .len(a.nodes[aid].items);
+        var nb: int = .len(b.nodes[bid].items);
+        var common: int = .min(na, nb);
+        var[mut] i: int = 0;
+        while (i < common) {
+            var cptr: str = ptr + "/" + std::fmt::int_to_str(i);
+            var sub: vec[DiffEntry] = diff_nodes(a, a.nodes[aid].items[i], b, b.nodes[bid].items[i], cptr);
+            var sn: int = .len(sub);
+            var[mut] si: int = 0;
+            while (si < sn) { out.push(sub[si]); si = si + 1; };
+            i = i + 1;
+        };
+        // Emit trailing array additions in ascending index order.
+        if (nb > na) {
+            i = na;
+            while (i < nb) {
+                var cptr: str = ptr + "/" + std::fmt::int_to_str(i);
+                var e: DiffEntry = { kind = DiffKind::Added, pointer = cptr, old_id = core::none_id(), new_id = b.nodes[bid].items[i] };
+                out.push([mov]e);
+                i = i + 1;
+            };
+        };
+        // Emit trailing array removals in descending index order so indices stay valid on apply.
+        if (na > nb) {
+            i = na - 1;
+            while (i >= nb) {
+                var cptr: str = ptr + "/" + std::fmt::int_to_str(i);
+                var e: DiffEntry = { kind = DiffKind::Removed, pointer = cptr, old_id = a.nodes[aid].items[i], new_id = core::none_id() };
+                out.push([mov]e);
+                i = i - 1;
+            };
+        };
+        return out;
+    };
+
+    var e: DiffEntry = { kind = DiffKind::Replaced, pointer = ptr, old_id = aid, new_id = bid };
+    out.push([mov]e);
+    return out;
+};
+
+fun[exp] diff(a[bor]: core::Doc, b[bor]: core::Doc): vec[DiffEntry] = {
+    return diff_nodes(a, a.root, b, b.root, "");
+};
+
+pro[exp] diff_to_patch(a[bor]: core::Doc, b[bor]: core::Doc): vec[PatchOp] = {
+    var entries: vec[DiffEntry] = diff(a, b);
+    var[mut] ops: vec[PatchOp] = {};
+    var n: int = .len(entries);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var ptr: str = entries[i].pointer;
+        var nid: int = entries[i].new_id;
+        when(entries[i].kind) {
+            is(DiffKind::Added) {
+                var[mut] vdoc: core::Doc = core::doc_new();
+                vdoc.root = core::clone_subtree([mut, bor]vdoc, b, nid);
+                var op: PatchOp = { op = PatchOpKind::Add, path = ptr, from = "", val_doc = [mov]vdoc };
+                ops.push([mov]op);
+            }
+            is(DiffKind::Removed) {
+                var op: PatchOp = { op = PatchOpKind::Remove, path = ptr, from = "", val_doc = core::doc_new() };
+                ops.push([mov]op);
+            }
+            is(DiffKind::Replaced) {
+                var[mut] vdoc: core::Doc = core::doc_new();
+                vdoc.root = core::clone_subtree([mut, bor]vdoc, b, nid);
+                var op: PatchOp = { op = PatchOpKind::Replace, path = ptr, from = "", val_doc = [mov]vdoc };
+                ops.push([mov]op);
+            }
+            * {}
+        };
+        i = i + 1;
+    };
+    return ops;
+};

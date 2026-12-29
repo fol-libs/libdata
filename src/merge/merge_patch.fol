@@ -1,0 +1,51 @@
+// RFC 7396 JSON Merge Patch implementation.
+
+pro merge_patch_node(
+    out[mut, bor]: core::Doc,
+    target[bor]: core::Doc,
+    target_id: int,
+    patch[bor]: core::Doc,
+    patch_id: int,
+): int = {
+    if (core::kind_of(patch, patch_id) != core::KIND_OBJECT) {
+        return core::clone_subtree(out, patch, patch_id);
+    };
+
+    var[mut] res_id: int = core::none_id();
+    if (target_id >= 0 and core::kind_of(target, target_id) == core::KIND_OBJECT) {
+        res_id = core::clone_subtree(out, target, target_id);
+    } else {
+        res_id = core::add_object(out, {}, core::span_empty());
+    };
+
+    var pn: int = .len(patch.nodes[patch_id].pairs);
+    var[mut] i: int = 0;
+    while (i < pn) {
+        var pk: str = patch.nodes[patch_id].pairs[i].key;
+        var pv: int = patch.nodes[patch_id].pairs[i].val;
+        var ksp: core::Span = patch.nodes[patch_id].pairs[i].key_span;
+        if (core::kind_of(patch, pv) == core::KIND_NULL) {
+            var _rem: bol = core::object_remove(out, res_id, pk) || on(_e) { return res_id; };
+        } else {
+            var[mut] existing_t: int = core::none_id();
+            if (target_id >= 0 and core::kind_of(target, target_id) == core::KIND_OBJECT) {
+                existing_t = core::get_key(target, target_id, pk);
+            };
+            var merged_child: int = merge_patch_node(out, target, existing_t, patch, pv);
+            core::object_set(out, res_id, pk, ksp, merged_child) || on(_e) {};
+        };
+        i = i + 1;
+    };
+    return res_id;
+};
+
+pro[exp] merge_patch(
+    target[bor]: core::Doc,
+    target_id: int,
+    patch[bor]: core::Doc,
+    patch_id: int,
+): core::Doc = {
+    var[mut] out: core::Doc = core::doc_new();
+    out.root = merge_patch_node([mut, bor]out, target, target_id, patch, patch_id);
+    return out;
+};

@@ -1,0 +1,177 @@
+// Configurable deep merge with pluggable ArrayMerge strategies and resource budgets.
+
+typ[exp] ArrayMerge: ent = {
+    con Replace;
+    con Append;
+    con ConcatUnique;
+    con MergeByIndex;
+};
+
+typ[exp] MergeOpts: rec = {
+    array_strategy: ArrayMerge,
+    null_deletes_key: bol,
+    limits: core::Limits,
+};
+
+fun[exp] merge_opts_default(): MergeOpts = {
+    return {
+        array_strategy = ArrayMerge::Replace,
+        null_deletes_key = false,
+        limits = core::limits_default(),
+    };
+};
+
+fun arr_contains_eq(doc[bor]: core::Doc, items[bor]: vec[int], src[bor]: core::Doc, cand: int): bol = {
+    var n: int = .len(items);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (core::doc_eq(doc, items[i], src, cand)) { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+pro deep_merge_node(
+    out[mut, bor]: core::Doc,
+    base[bor]: core::Doc,
+    bid: int,
+    overlay[bor]: core::Doc,
+    oid: int,
+    depth: int,
+    opts[bor]: MergeOpts,
+    budget[mut, bor]: core::Budget,
+): int / core::DataError = {
+    core::check_depth([bor]opts.limits, core::span_empty(), "", depth) || report;
+    var bk: int = core::kind_of(base, bid);
+    var ok: int = core::kind_of(overlay, oid);
+    var track: bol = opts.limits.track_spans;
+
+    // Recursive object merge.
+    if (bk == core::KIND_OBJECT and ok == core::KIND_OBJECT) {
+        var[mut] pairs: vec[core::Pair] = {};
+        var bn: int = .len(base.nodes[bid].pairs);
+        var[mut] bi: int = 0;
+        while (bi < bn) {
+            var p: core::Pair = base.nodes[bid].pairs[bi];
+            var ov: int = core::get_key(overlay, oid, p.key);
+            if (ov < 0) {
+                var cv: int = core::clone_subtree_budgeted(out, base, p.val, depth + 1, false, budget, core::span_empty(), p.key) || report;
+                var np: core::Pair = { key = p.key, key_span = p.key_span, val = cv };
+                pairs.push([mov]np);
+            } else if (opts.null_deletes_key and core::kind_of(overlay, ov) == core::KIND_NULL) {
+                // Key deleted by null overlay.
+            } else {
+                var mv: int = deep_merge_node(out, base, p.val, overlay, ov, depth + 1, opts, budget) || report;
+                var np: core::Pair = { key = p.key, key_span = p.key_span, val = mv };
+                pairs.push([mov]np);
+            };
+            bi = bi + 1;
+        };
+        var on_len: int = .len(overlay.nodes[oid].pairs);
+        var[mut] oi: int = 0;
+        while (oi < on_len) {
+            var p: core::Pair = overlay.nodes[oid].pairs[oi];
+            if (not core::has_key(base, bid, p.key)) {
+                if (not (opts.null_deletes_key and core::kind_of(overlay, p.val) == core::KIND_NULL)) {
+                    var cv: int = core::clone_subtree_budgeted(out, overlay, p.val, depth + 1, false, budget, core::span_empty(), p.key) || report;
+                    var np: core::Pair = { key = p.key, key_span = p.key_span, val = cv };
+                    pairs.push([mov]np);
+                };
+            };
+            oi = oi + 1;
+        };
+        core::check_keys([bor]opts.limits, core::span_empty(), "", .len(pairs)) || report;
+        core::charge_node(budget, core::span_of(base, bid), "", 0) || report;
+        return core::push_object(out, [mov]pairs, core::span_of(base, bid), track);
+    };
+
+    // Array merge according to ArrayMerge strategy.
+    if (bk == core::KIND_ARRAY and ok == core::KIND_ARRAY) {
+        when(opts.array_strategy) {
+            is(ArrayMerge::Replace) {
+                var cid: int = core::clone_subtree_budgeted(out, overlay, oid, depth, false, budget, core::span_empty(), "") || report;
+                return cid;
+            }
+            is(ArrayMerge::Append) {
+                var[mut] items: vec[int] = {};
+                var bn: int = .len(base.nodes[bid].items);
+                var[mut] i: int = 0;
+                while (i < bn) {
+                    var c: int = core::clone_subtree_budgeted(out, base, base.nodes[bid].items[i], depth + 1, false, budget, core::span_empty(), "") || report;
+                    items.push(c);
+                    i = i + 1;
+                };
+                var on_len: int = .len(overlay.nodes[oid].items);
+                i = 0;
+                while (i < on_len) {
+                    var c: int = core::clone_subtree_budgeted(out, overlay, overlay.nodes[oid].items[i], depth + 1, false, budget, core::span_empty(), "") || report;
+                    items.push(c);
+                    i = i + 1;
+                };
+                core::charge_node(budget, core::span_of(base, bid), "", 0) || report;
+                return core::push_array(out, [mov]items, core::span_of(base, bid), track);
+            }
+            is(ArrayMerge::ConcatUnique) {
+                var[mut] items: vec[int] = {};
+                var bn: int = .len(base.nodes[bid].items);
+                var[mut] i: int = 0;
+                while (i < bn) {
+                    var bi_id: int = base.nodes[bid].items[i];
+                    if (not arr_contains_eq([bor]out, [bor]items, base, bi_id)) {
+                        var c: int = core::clone_subtree_budgeted(out, base, bi_id, depth + 1, false, budget, core::span_empty(), "") || report;
+                        items.push(c);
+                    };
+                    i = i + 1;
+                };
+                var on_len: int = .len(overlay.nodes[oid].items);
+                i = 0;
+                while (i < on_len) {
+                    var oi_id: int = overlay.nodes[oid].items[i];
+                    if (not arr_contains_eq([bor]out, [bor]items, overlay, oi_id)) {
+                        var c: int = core::clone_subtree_budgeted(out, overlay, oi_id, depth + 1, false, budget, core::span_empty(), "") || report;
+                        items.push(c);
+                    };
+                    i = i + 1;
+                };
+                core::charge_node(budget, core::span_of(base, bid), "", 0) || report;
+                return core::push_array(out, [mov]items, core::span_of(base, bid), track);
+            }
+            is(ArrayMerge::MergeByIndex) {
+                var[mut] items: vec[int] = {};
+                var bn: int = .len(base.nodes[bid].items);
+                var on_len: int = .len(overlay.nodes[oid].items);
+                var common: int = .min(bn, on_len);
+                var[mut] i: int = 0;
+                while (i < common) {
+                    var m: int = deep_merge_node(out, base, base.nodes[bid].items[i], overlay, overlay.nodes[oid].items[i], depth + 1, opts, budget) || report;
+                    items.push(m);
+                    i = i + 1;
+                };
+                while (i < bn) {
+                    var c: int = core::clone_subtree_budgeted(out, base, base.nodes[bid].items[i], depth + 1, false, budget, core::span_empty(), "") || report;
+                    items.push(c);
+                    i = i + 1;
+                };
+                while (i < on_len) {
+                    var c: int = core::clone_subtree_budgeted(out, overlay, overlay.nodes[oid].items[i], depth + 1, false, budget, core::span_empty(), "") || report;
+                    items.push(c);
+                    i = i + 1;
+                };
+                core::charge_node(budget, core::span_of(base, bid), "", 0) || report;
+                return core::push_array(out, [mov]items, core::span_of(base, bid), track);
+            }
+            * {}
+        };
+    };
+
+    var cid: int = core::clone_subtree_budgeted(out, overlay, oid, depth, false, budget, core::span_empty(), "") || report;
+    return cid;
+};
+
+pro[exp] deep_merge(base[bor]: core::Doc, overlay[bor]: core::Doc, opts[bor]: MergeOpts): core::Doc / core::DataError = {
+    var[mut] out: core::Doc = core::doc_new();
+    var[mut] budget: core::Budget = core::budget_new(opts.limits, 0);
+    var root: int = deep_merge_node([mut, bor]out, base, base.root, overlay, overlay.root, 0, opts, [mut, bor]budget) || report;
+    out.root = root;
+    return out;
+};

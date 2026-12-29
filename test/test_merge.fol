@@ -1,0 +1,144 @@
+// Conformance tests for libdata::merge (RFC 7396, RFC 6902, deep_merge, and structural diff).
+
+pro expect_merge(label: str, ok: bol): int = {
+    if (ok) {
+        std::io::echo_str("ok   " + label);
+        return 0;
+    };
+    std::io::echo_str("FAIL " + label);
+    return 1;
+};
+
+pro check_rfc7396(target_s: str, patch_s: str, want_s: str): bol = {
+    var t: libdata::core::Doc = libdata::json::parse(target_s) || on(_e) { return false; };
+    var p: libdata::core::Doc = libdata::json::parse(patch_s) || on(_e) { return false; };
+    var w: libdata::core::Doc = libdata::json::parse(want_s) || on(_e) { return false; };
+    var res: libdata::core::Doc = libdata::merge::merge_patch([bor]t, t.root, [bor]p, p.root);
+    return libdata::core::doc_eq([bor]res, res.root, [bor]w, w.root);
+};
+
+pro test_rfc7396_all_15_vectors(): int = {
+    var[mut] bad: int = 0;
+    // All 15 official RFC 7396 Appendix A test cases.
+    bad = bad + expect_merge("rfc7396 A.1", check_rfc7396("{\"a\":\"b\"}", "{\"a\":\"c\"}", "{\"a\":\"c\"}"));
+    bad = bad + expect_merge("rfc7396 A.2", check_rfc7396("{\"a\":\"b\"}", "{\"b\":\"c\"}", "{\"a\":\"b\",\"b\":\"c\"}"));
+    bad = bad + expect_merge("rfc7396 A.3", check_rfc7396("{\"a\":\"b\"}", "{\"a\":null}", "{}"));
+    bad = bad + expect_merge("rfc7396 A.4", check_rfc7396("{\"a\":\"b\",\"b\":\"c\"}", "{\"a\":null}", "{\"b\":\"c\"}"));
+    bad = bad + expect_merge("rfc7396 A.5", check_rfc7396("{\"a\":[\"b\"]}", "{\"a\":\"c\"}", "{\"a\":\"c\"}"));
+    bad = bad + expect_merge("rfc7396 A.6", check_rfc7396("{\"a\":\"c\"}", "{\"a\":[\"b\"]}", "{\"a\":[\"b\"]}"));
+    bad = bad + expect_merge("rfc7396 A.7", check_rfc7396("{\"a\":{\"b\":\"c\"}}", "{\"a\":{\"b\":\"d\",\"c\":null}}", "{\"a\":{\"b\":\"d\"}}"));
+    bad = bad + expect_merge("rfc7396 A.8", check_rfc7396("{\"a\":[{\"b\":\"c\"}]}", "{\"a\":[1]}", "{\"a\":[1]}"));
+    bad = bad + expect_merge("rfc7396 A.9", check_rfc7396("[\"a\",\"b\"]", "[\"c\",\"d\"]", "[\"c\",\"d\"]"));
+    bad = bad + expect_merge("rfc7396 A.10", check_rfc7396("{\"a\":\"b\"}", "[\"c\"]", "[\"c\"]"));
+    bad = bad + expect_merge("rfc7396 A.11", check_rfc7396("{\"a\":\"foo\"}", "null", "null"));
+    bad = bad + expect_merge("rfc7396 A.12", check_rfc7396("{\"a\":\"foo\"}", "\"bar\"", "\"bar\""));
+    bad = bad + expect_merge("rfc7396 A.13", check_rfc7396("{\"e\":null}", "{\"a\":1}", "{\"e\":null,\"a\":1}"));
+    bad = bad + expect_merge("rfc7396 A.14", check_rfc7396("[1,2]", "{\"a\":\"b\",\"c\":null}", "{\"a\":\"b\"}"));
+    bad = bad + expect_merge("rfc7396 A.15", check_rfc7396("{}", "{\"a\":{\"bb\":{\"ccc\":null}}}", "{\"a\":{\"bb\":{}}}"));
+    return bad;
+};
+
+pro check_rfc6902_ok(target_s: str, patch_s: str, want_s: str): bol = {
+    var t: libdata::core::Doc = libdata::json::parse(target_s) || on(_e) { return false; };
+    var pdoc: libdata::core::Doc = libdata::json::parse(patch_s) || on(_e) { return false; };
+    var w: libdata::core::Doc = libdata::json::parse(want_s) || on(_e) { return false; };
+    var ops: vec[libdata::merge::PatchOp] = libdata::merge::patch_from_doc([bor]pdoc, pdoc.root) || on(_e) { return false; };
+    var res: libdata::core::Doc = libdata::merge::apply_patch([bor]t, [bor]ops) || on(_e) { return false; };
+    return libdata::core::doc_eq([bor]res, res.root, [bor]w, w.root);
+};
+
+pro check_rfc6902_err(target_s: str, patch_s: str, want_err: str): bol = {
+    var t: libdata::core::Doc = libdata::json::parse(target_s) || on(_e) { return false; };
+    var pdoc: libdata::core::Doc = libdata::json::parse(patch_s) || on(_e) { return false; };
+    var ops: vec[libdata::merge::PatchOp] = libdata::merge::patch_from_doc([bor]pdoc, pdoc.root) || on(_e) { return false; };
+    var _res: libdata::core::Doc = libdata::merge::apply_patch([bor]t, [bor]ops) || on(e) {
+        return libdata::core::error_kind_name(e.kind) == want_err;
+    };
+    return false;
+};
+
+pro test_rfc6902_vectors_and_atomicity(): int = {
+    var[mut] bad: int = 0;
+
+    // RFC 6902 Appendix A official vectors.
+    bad = bad + expect_merge("rfc6902 A.1 add object member", check_rfc6902_ok("{\"foo\":\"bar\"}", "[{\"op\":\"add\",\"path\":\"/baz\",\"value\":\"qux\"}]", "{\"foo\":\"bar\",\"baz\":\"qux\"}"));
+    bad = bad + expect_merge("rfc6902 A.2 add array element", check_rfc6902_ok("{\"foo\":[\"bar\",\"baz\"]}", "[{\"op\":\"add\",\"path\":\"/foo/1\",\"value\":\"qux\"}]", "{\"foo\":[\"bar\",\"qux\",\"baz\"]}"));
+    bad = bad + expect_merge("rfc6902 A.3 remove object member", check_rfc6902_ok("{\"baz\":\"qux\",\"foo\":\"bar\"}", "[{\"op\":\"remove\",\"path\":\"/baz\"}]", "{\"foo\":\"bar\"}"));
+    bad = bad + expect_merge("rfc6902 A.4 remove array element", check_rfc6902_ok("{\"foo\":[\"bar\",\"qux\",\"baz\"]}", "[{\"op\":\"remove\",\"path\":\"/foo/1\"}]", "{\"foo\":[\"bar\",\"baz\"]}"));
+    bad = bad + expect_merge("rfc6902 A.5 replace value", check_rfc6902_ok("{\"baz\":\"qux\",\"foo\":\"bar\"}", "[{\"op\":\"replace\",\"path\":\"/baz\",\"value\":\"boo\"}]", "{\"baz\":\"boo\",\"foo\":\"bar\"}"));
+    bad = bad + expect_merge("rfc6902 A.6 move value", check_rfc6902_ok("{\"foo\":{\"bar\":\"baz\",\"waldo\":\"fred\"},\"qux\":{\"corge\":\"grault\"}}", "[{\"op\":\"move\",\"from\":\"/foo/waldo\",\"path\":\"/qux/thud\"}]", "{\"foo\":{\"bar\":\"baz\"},\"qux\":{\"corge\":\"grault\",\"thud\":\"fred\"}}"));
+    bad = bad + expect_merge("rfc6902 A.7 move array element", check_rfc6902_ok("{\"foo\":[\"all\",\"grass\",\"cows\",\"eat\"]}", "[{\"op\":\"move\",\"from\":\"/foo/1\",\"path\":\"/foo/3\"}]", "{\"foo\":[\"all\",\"cows\",\"eat\",\"grass\"]}"));
+    bad = bad + expect_merge("rfc6902 A.8 test success", check_rfc6902_ok("{\"baz\":\"qux\",\"foo\":[\"a\",2,\"c\"]}", "[{\"op\":\"test\",\"path\":\"/baz\",\"value\":\"qux\"},{\"op\":\"test\",\"path\":\"/foo/1\",\"value\":2}]", "{\"baz\":\"qux\",\"foo\":[\"a\",2,\"c\"]}"));
+    bad = bad + expect_merge("rfc6902 A.9 test failure", check_rfc6902_err("{\"baz\":\"qux\"}", "[{\"op\":\"test\",\"path\":\"/baz\",\"value\":\"bar\"}]", "patch_test_failed"));
+    bad = bad + expect_merge("rfc6902 A.10 add nested member", check_rfc6902_ok("{\"foo\":\"bar\"}", "[{\"op\":\"add\",\"path\":\"/child\",\"value\":{\"grandchild\":{}}}]", "{\"foo\":\"bar\",\"child\":{\"grandchild\":{}}}"));
+    bad = bad + expect_merge("rfc6902 A.12 add nonexistent parent fails", check_rfc6902_err("{\"foo\":\"bar\"}", "[{\"op\":\"add\",\"path\":\"/baz/bat\",\"value\":\"qux\"}]", "key_not_found"));
+    bad = bad + expect_merge("rfc6902 A.14 ~01 escape ordering", check_rfc6902_ok("{\"/\":9,\"~1\":10}", "[{\"op\":\"test\",\"path\":\"/~01\",\"value\":10}]", "{\"/\":9,\"~1\":10}"));
+    bad = bad + expect_merge("rfc6902 A.15 string vs number test fails", check_rfc6902_err("{\"/\":9,\"~1\":10}", "[{\"op\":\"test\",\"path\":\"/~01\",\"value\":\"10\"}]", "patch_test_failed"));
+    bad = bad + expect_merge("rfc6902 A.16 add array append /-", check_rfc6902_ok("{\"foo\":[\"bar\"]}", "[{\"op\":\"add\",\"path\":\"/foo/-\",\"value\":[\"abc\",\"def\"]}]", "{\"foo\":[\"bar\",[\"abc\",\"def\"]]}"));
+
+    // Copy op, move-into-child rejection, and atomic rollback on mid-patch test failure.
+    bad = bad + expect_merge("rfc6902: copy op", check_rfc6902_ok("{\"a\":{\"x\":1}}", "[{\"op\":\"copy\",\"from\":\"/a\",\"path\":\"/b\"}]", "{\"a\":{\"x\":1},\"b\":{\"x\":1}}"));
+    bad = bad + expect_merge("rfc6902: move into own child rejected", check_rfc6902_err("{\"a\":{\"b\":1}}", "[{\"op\":\"move\",\"from\":\"/a\",\"path\":\"/a/c\"}]", "invalid_pointer"));
+    bad = bad + expect_merge("rfc6902: atomic rollback on failed test after add", check_rfc6902_err("{\"a\":1}", "[{\"op\":\"add\",\"path\":\"/b\",\"value\":2},{\"op\":\"test\",\"path\":\"/a\",\"value\":99}]", "patch_test_failed"));
+
+    // patch_to_doc -> patch_from_doc roundtrip.
+    var pdoc: libdata::core::Doc = libdata::json::parse("[{\"op\":\"add\",\"path\":\"/x\",\"value\":1},{\"op\":\"remove\",\"path\":\"/y\"}]") || on(_e) { return bad + 1; };
+    var ops: vec[libdata::merge::PatchOp] = libdata::merge::patch_from_doc([bor]pdoc, pdoc.root) || on(_e) { return bad + 1; };
+    var pdoc2: libdata::core::Doc = libdata::merge::patch_to_doc([bor]ops);
+    bad = bad + expect_merge("rfc6902: patch_to_doc roundtrip", libdata::core::doc_eq([bor]pdoc, pdoc.root, [bor]pdoc2, pdoc2.root));
+
+    return bad;
+};
+
+pro test_deep_merge_and_diff(): int = {
+    var[mut] bad: int = 0;
+
+    var base: libdata::core::Doc = libdata::json::parse("{\"a\":1,\"arr\":[1,2],\"nested\":{\"x\":1,\"y\":2}}") || on(_e) { return bad + 1; };
+    var over: libdata::core::Doc = libdata::json::parse("{\"b\":2,\"arr\":[2,3],\"nested\":{\"y\":9,\"z\":3}}") || on(_e) { return bad + 1; };
+
+    // ArrayMerge::Replace
+    var o_rep: libdata::merge::MergeOpts = libdata::merge::merge_opts_default();
+    var m_rep: libdata::core::Doc = libdata::merge::deep_merge([bor]base, [bor]over, [bor]o_rep) || on(_e) { return bad + 1; };
+    var w_rep: libdata::core::Doc = libdata::json::parse("{\"a\":1,\"arr\":[2,3],\"nested\":{\"x\":1,\"y\":9,\"z\":3},\"b\":2}") || on(_e) { return bad + 1; };
+    bad = bad + expect_merge("deep_merge: ArrayMerge::Replace", libdata::core::doc_eq([bor]m_rep, m_rep.root, [bor]w_rep, w_rep.root));
+
+    // ArrayMerge::Append
+    var[mut] o_app: libdata::merge::MergeOpts = libdata::merge::merge_opts_default();
+    o_app.array_strategy = libdata::merge::ArrayMerge::Append;
+    var m_app: libdata::core::Doc = libdata::merge::deep_merge([bor]base, [bor]over, [bor]o_app) || on(_e) { return bad + 1; };
+    var arr_app_id: int = libdata::core::get_key([bor]m_app, m_app.root, "arr");
+    bad = bad + expect_merge("deep_merge: ArrayMerge::Append len 4", libdata::core::len_of([bor]m_app, arr_app_id) == 4);
+
+    // ArrayMerge::ConcatUnique
+    var[mut] o_uniq: libdata::merge::MergeOpts = libdata::merge::merge_opts_default();
+    o_uniq.array_strategy = libdata::merge::ArrayMerge::ConcatUnique;
+    var m_uniq: libdata::core::Doc = libdata::merge::deep_merge([bor]base, [bor]over, [bor]o_uniq) || on(_e) { return bad + 1; };
+    var arr_uniq_id: int = libdata::core::get_key([bor]m_uniq, m_uniq.root, "arr");
+    bad = bad + expect_merge("deep_merge: ArrayMerge::ConcatUnique len 3", libdata::core::len_of([bor]m_uniq, arr_uniq_id) == 3);
+
+    // ArrayMerge::MergeByIndex
+    var bi_a: libdata::core::Doc = libdata::json::parse("[{\"a\":1},{\"b\":2}]") || on(_e) { return bad + 1; };
+    var bi_b: libdata::core::Doc = libdata::json::parse("[{\"c\":3}]") || on(_e) { return bad + 1; };
+    var[mut] o_idx: libdata::merge::MergeOpts = libdata::merge::merge_opts_default();
+    o_idx.array_strategy = libdata::merge::ArrayMerge::MergeByIndex;
+    var m_idx: libdata::core::Doc = libdata::merge::deep_merge([bor]bi_a, [bor]bi_b, [bor]o_idx) || on(_e) { return bad + 1; };
+    var w_idx: libdata::core::Doc = libdata::json::parse("[{\"a\":1,\"c\":3},{\"b\":2}]") || on(_e) { return bad + 1; };
+    bad = bad + expect_merge("deep_merge: ArrayMerge::MergeByIndex", libdata::core::doc_eq([bor]m_idx, m_idx.root, [bor]w_idx, w_idx.root));
+
+    // Structural diff -> diff_to_patch -> apply_patch == target identity check (including array shrink, grow, and ~/ escaping).
+    var da: libdata::core::Doc = libdata::json::parse("{\"a/b\":1,\"m~n\":2,\"drop\":true,\"shrink\":[1,2,3,4],\"grow\":[10],\"nested\":{\"k\":1}}") || on(_e) { return bad + 1; };
+    var db: libdata::core::Doc = libdata::json::parse("{\"a/b\":99,\"m~n\":2,\"added\":\"hi\",\"shrink\":[1,5],\"grow\":[10,20,30],\"nested\":{\"k\":2,\"n\":3}}") || on(_e) { return bad + 1; };
+    var patch_ops: vec[libdata::merge::PatchOp] = libdata::merge::diff_to_patch([bor]da, [bor]db);
+    var patched: libdata::core::Doc = libdata::merge::apply_patch([bor]da, [bor]patch_ops) || on(_e) { return bad + 1; };
+    bad = bad + expect_merge("diff: apply_patch(a, diff_to_patch(a, b)) == b", libdata::core::doc_eq([bor]patched, patched.root, [bor]db, db.root));
+
+    return bad;
+};
+
+pro test_merge_all(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_rfc7396_all_15_vectors();
+    bad = bad + test_rfc6902_vectors_and_atomicity();
+    bad = bad + test_deep_merge_and_diff();
+    return bad;
+};

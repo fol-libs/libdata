@@ -1,0 +1,199 @@
+// RFC 6902 JSON Patch types, serialization, and atomic execution with rollback on failure.
+
+typ[exp] PatchOpKind: ent = {
+    con Add;
+    con Remove;
+    con Replace;
+    con Move;
+    con Copy;
+    con Test;
+};
+
+typ[exp] PatchOp: rec = {
+    op: PatchOpKind,
+    path: str,
+    from: str,
+    val_doc: core::Doc,
+};
+
+fun patch_op_name(k: PatchOpKind): str = {
+    when(k) {
+        is(PatchOpKind::Add) { return "add"; }
+        is(PatchOpKind::Remove) { return "remove"; }
+        is(PatchOpKind::Replace) { return "replace"; }
+        is(PatchOpKind::Move) { return "move"; }
+        is(PatchOpKind::Copy) { return "copy"; }
+        is(PatchOpKind::Test) { return "test"; }
+        * { return ""; }
+    };
+    return "";
+};
+
+pro[exp] patch_from_doc(doc[bor]: core::Doc, root: int): vec[PatchOp] / core::DataError = {
+    if (core::kind_of(doc, root) != core::KIND_ARRAY) {
+        report core::make_error(core::ErrorKind::TypeMismatch, core::span_of(doc, root), "", "JSON Patch document must be an array");
+    };
+    var n: int = .len(doc.nodes[root].items);
+    var[mut] ops: vec[PatchOp] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        var oid: int = doc.nodes[root].items[i];
+        var osp: core::Span = core::span_of(doc, oid);
+        if (core::kind_of(doc, oid) != core::KIND_OBJECT) {
+            report core::make_error(core::ErrorKind::TypeMismatch, osp, "", "JSON Patch operation must be an object");
+        };
+        var[mut] op_str: str = "";
+        when(core::get_str(doc, oid, "op")) {
+            on(s) { op_str = s; }
+            * { report core::make_error(core::ErrorKind::KeyNotFound, osp, "op", "JSON Patch op missing string 'op'"); }
+        };
+        var[mut] path_str: str = "";
+        when(core::get_str(doc, oid, "path")) {
+            on(s) { path_str = s; }
+            * { report core::make_error(core::ErrorKind::KeyNotFound, osp, "path", "JSON Patch op missing string 'path'"); }
+        };
+        var[mut] kind: PatchOpKind = PatchOpKind::Add;
+        var[mut] need_val: bol = false;
+        var[mut] need_from: bol = false;
+        if (op_str == "add") { kind = PatchOpKind::Add; need_val = true; }
+        else if (op_str == "remove") { kind = PatchOpKind::Remove; }
+        else if (op_str == "replace") { kind = PatchOpKind::Replace; need_val = true; }
+        else if (op_str == "move") { kind = PatchOpKind::Move; need_from = true; }
+        else if (op_str == "copy") { kind = PatchOpKind::Copy; need_from = true; }
+        else if (op_str == "test") { kind = PatchOpKind::Test; need_val = true; }
+        else {
+            report core::make_error(core::ErrorKind::Syntax, osp, "op", "unknown JSON Patch op: " + op_str);
+        };
+
+        var[mut] from_str: str = "";
+        if (need_from) {
+            when(core::get_str(doc, oid, "from")) {
+                on(s) { from_str = s; }
+                * { report core::make_error(core::ErrorKind::KeyNotFound, osp, "from", "JSON Patch op missing string 'from'"); }
+            };
+        };
+        var[mut] vdoc: core::Doc = core::doc_new();
+        if (need_val) {
+            var vid: int = core::get_key(doc, oid, "value");
+            if (vid < 0) {
+                report core::make_error(core::ErrorKind::KeyNotFound, osp, "value", "JSON Patch op missing 'value'");
+            };
+            vdoc.root = core::clone_subtree([mut, bor]vdoc, doc, vid);
+        };
+        var pop: PatchOp = { op = kind, path = path_str, from = from_str, val_doc = [mov]vdoc };
+        ops.push([mov]pop);
+        i = i + 1;
+    };
+    return ops;
+};
+
+pro[exp] patch_to_doc(ops[bor]: vec[PatchOp]): core::Doc = {
+    var[mut] doc: core::Doc = core::doc_new();
+    var sp: core::Span = core::span_empty();
+    var[mut] items: vec[int] = {};
+    var n: int = .len(ops);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var obj: int = core::add_object([mut, bor]doc, {}, sp);
+        var op_nid: int = core::add_str([mut, bor]doc, patch_op_name(ops[i].op), sp);
+        var path_nid: int = core::add_str([mut, bor]doc, ops[i].path, sp);
+        core::object_set([mut, bor]doc, obj, "op", sp, op_nid) || on(_e) {};
+        core::object_set([mut, bor]doc, obj, "path", sp, path_nid) || on(_e) {};
+        when(ops[i].op) {
+            is(PatchOpKind::Move) {
+                var fs: int = core::add_str([mut, bor]doc, ops[i].from, sp);
+                core::object_set([mut, bor]doc, obj, "from", sp, fs) || on(_e) {};
+            }
+            is(PatchOpKind::Copy) {
+                var fs: int = core::add_str([mut, bor]doc, ops[i].from, sp);
+                core::object_set([mut, bor]doc, obj, "from", sp, fs) || on(_e) {};
+            }
+            is(PatchOpKind::Add) {
+                var cv: int = core::clone_subtree([mut, bor]doc, [bor]ops[i].val_doc, ops[i].val_doc.root);
+                core::object_set([mut, bor]doc, obj, "value", sp, cv) || on(_e) {};
+            }
+            is(PatchOpKind::Replace) {
+                var cv: int = core::clone_subtree([mut, bor]doc, [bor]ops[i].val_doc, ops[i].val_doc.root);
+                core::object_set([mut, bor]doc, obj, "value", sp, cv) || on(_e) {};
+            }
+            is(PatchOpKind::Test) {
+                var cv: int = core::clone_subtree([mut, bor]doc, [bor]ops[i].val_doc, ops[i].val_doc.root);
+                core::object_set([mut, bor]doc, obj, "value", sp, cv) || on(_e) {};
+            }
+            * {}
+        };
+        items.push(obj);
+        i = i + 1;
+    };
+    doc.root = core::add_array([mut, bor]doc, [mov]items, sp);
+    return doc;
+};
+
+fun is_proper_prefix_tokens(prefix[bor]: vec[str], target[bor]: vec[str]): bol = {
+    var pn: int = .len(prefix);
+    var tn: int = .len(target);
+    if (pn >= tn) { return false; };
+    var[mut] i: int = 0;
+    while (i < pn) {
+        if (prefix[i] != target[i]) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+// Apply RFC 6902 patch atomically on a cloned document (zero side effects on error).
+pro[exp] apply_patch(target[bor]: core::Doc, ops[bor]: vec[PatchOp]): core::Doc / core::DataError = {
+    var[mut] work: core::Doc = core::doc_new();
+    work.root = core::clone_subtree([mut, bor]work, target, target.root);
+
+    var n: int = .len(ops);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var path: str = ops[i].path;
+        var from: str = ops[i].from;
+        when(ops[i].op) {
+            is(PatchOpKind::Add) {
+                var vid: int = core::clone_subtree([mut, bor]work, [bor]ops[i].val_doc, ops[i].val_doc.root);
+                work.root = query::pointer_insert_at([mut, bor]work, work.root, path, vid) || report;
+            }
+            is(PatchOpKind::Remove) {
+                var _rem: int = query::pointer_remove([mut, bor]work, work.root, path) || report;
+            }
+            is(PatchOpKind::Replace) {
+                var _exists: int = query::pointer_get([bor]work, work.root, path) || report;
+                var vid: int = core::clone_subtree([mut, bor]work, [bor]ops[i].val_doc, ops[i].val_doc.root);
+                work.root = query::pointer_set([mut, bor]work, work.root, path, vid) || report;
+            }
+            is(PatchOpKind::Move) {
+                var from_toks: vec[str] = query::pointer_parse(from) || report;
+                var path_toks: vec[str] = query::pointer_parse(path) || report;
+                if (is_proper_prefix_tokens([bor]from_toks, [bor]path_toks)) {
+                    report core::make_error(core::ErrorKind::InvalidPointer, core::span_empty(), path, "cannot move value into its own child");
+                };
+                if (from == path) {
+                    var _exists: int = query::pointer_get([bor]work, work.root, from) || report;
+                } else {
+                    var moved_id: int = query::pointer_remove([mut, bor]work, work.root, from) || report;
+                    work.root = query::pointer_insert_at([mut, bor]work, work.root, path, moved_id) || report;
+                };
+            }
+            is(PatchOpKind::Copy) {
+                var src_id: int = query::pointer_get([bor]work, work.root, from) || report;
+                var snap: core::Doc = work;
+                var cloned_id: int = core::clone_subtree([mut, bor]work, [bor]snap, src_id);
+                work.root = query::pointer_insert_at([mut, bor]work, work.root, path, cloned_id) || report;
+            }
+            is(PatchOpKind::Test) {
+                var got_id: int = query::pointer_get([bor]work, work.root, path) || on(_e) {
+                    report core::make_error(core::ErrorKind::PatchTestFailed, core::span_empty(), path, "JSON Patch test path does not exist");
+                };
+                if (not core::doc_eq([bor]work, got_id, [bor]ops[i].val_doc, ops[i].val_doc.root)) {
+                    report core::make_error(core::ErrorKind::PatchTestFailed, core::span_empty(), path, "JSON Patch test value mismatch");
+                };
+            }
+            * {}
+        };
+        i = i + 1;
+    };
+    return work;
+};
