@@ -21,6 +21,8 @@ pro[] main(): int = {
     bad = bad + test_csv_all();
     bad = bad + test_query_all();
     bad = bad + test_merge_all();
+    bad = bad + test_roundtrip_all();
+    bad = bad + test_security_all();
     std::io::echo_str("failures: " + std::fmt::int_to_str(bad));
     return bad;
 };

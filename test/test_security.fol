@@ -1,0 +1,198 @@
+// Adversarial DoS and security torture tests across all libdata parsers and writers.
+
+pro expect_sec(label: str, ok: bol): int = {
+    if (ok) {
+        std::io::echo_str("ok   " + label);
+        return 0;
+    };
+    std::io::echo_str("FAIL " + label);
+    return 1;
+};
+
+fun repeat_byte(ch: int, count: int): str = {
+    var[mut] out: vec[u8] = {};
+    out.reserve(count);
+    var[mut] i: int = 0;
+    while (i < count) {
+        out.push(libdata::core::to_u8(ch));
+        i = i + 1;
+    };
+    return .str_from_bytes([mov]out);
+};
+
+pro parse_expect_err(fmt: libdata::core::Format, text: str, lim[bor]: libdata::core::Limits, want: str): bol = {
+    var _d: libdata::core::Doc = libdata::parse_with_limits(fmt, text, lim) || on(e) {
+        return libdata::core::error_kind_name(e.kind) == want;
+    };
+    return false;
+};
+
+pro test_security_yaml_bombs_and_cycles(): int = {
+    var[mut] bad: int = 0;
+    var lim: libdata::core::Limits = libdata::core::limits_default();
+
+    // 10-level YAML billion-laughs alias bomb -> LimitAlias.
+    var bomb10: str =
+    "a0: &a0 [\"lol\",\"lol\",\"lol\",\"lol\"]\n" +
+    "a1: &a1 [*a0,*a0,*a0,*a0]\n" +
+    "a2: &a2 [*a1,*a1,*a1,*a1]\n" +
+    "a3: &a3 [*a2,*a2,*a2,*a2]\n" +
+    "a4: &a4 [*a3,*a3,*a3,*a3]\n" +
+    "a5: &a5 [*a4,*a4,*a4,*a4]\n" +
+    "a6: &a6 [*a5,*a5,*a5,*a5]\n" +
+    "a7: &a7 [*a6,*a6,*a6,*a6]\n" +
+    "a8: &a8 [*a7,*a7,*a7,*a7]\n" +
+    "a9: &a9 [*a8,*a8,*a8,*a8]\n" +
+    "root: [*a9,*a9,*a9,*a9]\n";
+    bad = bad + expect_sec("sec: 10-level YAML billion-laughs -> LimitAlias", parse_expect_err(libdata::core::Format::Yaml, bomb10, [bor]lim, "limit_alias"));
+
+    // Direct and nested cyclic YAML aliases -> CyclicAlias.
+    bad = bad + expect_sec("sec: YAML direct cyclic alias -> CyclicAlias", parse_expect_err(libdata::core::Format::Yaml, "a: &x [*x]\n", [bor]lim, "cyclic_alias"));
+    bad = bad + expect_sec("sec: YAML nested cyclic alias -> CyclicAlias", parse_expect_err(libdata::core::Format::Yaml, "a: &x { b: { c: *x } }\n", [bor]lim, "cyclic_alias"));
+
+    return bad;
+};
+
+pro test_security_deep_nesting_and_limits(): int = {
+    var[mut] bad: int = 0;
+    var lim: libdata::core::Limits = libdata::core::limits_default();
+
+    // 2,000-deep array nesting across JSON DOM, JsonReader, TOML, and YAML.
+    var deep_arr: str = repeat_byte(91, 2000) + "1" + repeat_byte(93, 2000);
+    bad = bad + expect_sec("sec: 2000-deep JSON '[' -> LimitDepth", parse_expect_err(libdata::core::Format::Json, deep_arr, [bor]lim, "limit_depth"));
+    bad = bad + expect_sec("sec: 2000-deep TOML '[' -> LimitDepth", parse_expect_err(libdata::core::Format::Toml, "a = " + deep_arr + "\n", [bor]lim, "limit_depth"));
+    bad = bad + expect_sec("sec: 2000-deep YAML '[' -> LimitDepth", parse_expect_err(libdata::core::Format::Yaml, deep_arr, [bor]lim, "limit_depth"));
+
+    // 2,000-deep JSON object nesting.
+    var[mut] deep_obj_b: vec[u8] = {};
+    var[mut] di: int = 0;
+    while (di < 2000) {
+        libdata::core::bytes_push_str([mut, bor]deep_obj_b, "{\"a\":");
+        di = di + 1;
+    };
+    deep_obj_b.push(libdata::core::to_u8(49));
+    di = 0;
+    while (di < 2000) {
+        deep_obj_b.push(libdata::core::to_u8(125));
+        di = di + 1;
+    };
+    var deep_obj: str = .str_from_bytes([mov]deep_obj_b);
+    bad = bad + expect_sec("sec: 2000-deep JSON '{' -> LimitDepth", parse_expect_err(libdata::core::Format::Json, deep_obj, [bor]lim, "limit_depth"));
+
+    // 2,000-deep nesting in streaming JsonReader.
+    var[mut] sr: libdata::json::JsonReader = libdata::json::reader_new(deep_arr, libdata::json::opts_strict());
+    var[mut] sr_hit: bol = false;
+    var[mut] step: int = 0;
+    while (step < 500) {
+        var _ev: libdata::json::JsonEventSpan = libdata::json::next_event([mut, bor]sr) || on(e) {
+            sr_hit = libdata::core::error_kind_name(e.kind) == "limit_depth";
+            break;
+        };
+        step = step + 1;
+    };
+    bad = bad + expect_sec("sec: 2000-deep JsonReader -> LimitDepth", sr_hit);
+
+    // max_bytes, max_nodes, max_keys_per_object, and max_encoded_bytes enforcement.
+    var[mut] small_b: libdata::core::Limits = libdata::core::limits_default();
+    small_b.max_bytes = 10;
+    bad = bad + expect_sec("sec: max_bytes enforced", parse_expect_err(libdata::core::Format::Json, "[1,2,3,4,5,6,7,8]", [bor]small_b, "limit_bytes"));
+
+    var[mut] small_n: libdata::core::Limits = libdata::core::limits_default();
+    small_n.max_nodes = 4;
+    bad = bad + expect_sec("sec: max_nodes enforced", parse_expect_err(libdata::core::Format::Json, "[1,2,3,4,5]", [bor]small_n, "limit_nodes"));
+
+    var[mut] small_k: libdata::core::Limits = libdata::core::limits_default();
+    small_k.max_keys_per_object = 2;
+    bad = bad + expect_sec("sec: max_keys_per_object enforced in JSON", parse_expect_err(libdata::core::Format::Json, "{\"a\":1,\"b\":2,\"c\":3}", [bor]small_k, "limit_keys"));
+    bad = bad + expect_sec("sec: max_keys_per_object enforced in TOML", parse_expect_err(libdata::core::Format::Toml, "a = 1\nb = 2\nc = 3\n", [bor]small_k, "limit_keys"));
+    bad = bad + expect_sec("sec: max_keys_per_object enforced in YAML", parse_expect_err(libdata::core::Format::Yaml, "a: 1\nb: 2\nc: 3\n", [bor]small_k, "limit_keys"));
+
+    var doc_enc: libdata::core::Doc = libdata::json::parse("{\"k\":\"long_string_value_12345\"}") || on(_e) { return bad + 1; };
+    var[mut] enc_opts: libdata::json::JsonFmtOpts = libdata::json::fmt_compact();
+    enc_opts.limits.max_encoded_bytes = 10;
+    var[mut] enc_hit: bol = false;
+    var _eo: str = libdata::json::format_with([bor]doc_enc, doc_enc.root, [bor]enc_opts) || on(e) {
+        enc_hit = libdata::core::error_kind_name(e.kind) == "limit_bytes";
+        return bad + expect_sec("sec: max_encoded_bytes enforced in writer", enc_hit);
+    };
+    return bad + 1;
+};
+
+pro test_security_unicode_utf8_and_cr(): int = {
+    var[mut] bad: int = 0;
+    var lim: libdata::core::Limits = libdata::core::limits_default();
+
+    // Unpaired UTF-16 surrogates in JSON and YAML double-quoted strings.
+    bad = bad + expect_sec("sec: JSON unpaired high surrogate -> InvalidUnicode", parse_expect_err(libdata::core::Format::Json, "\"\\uD800\"", [bor]lim, "invalid_unicode"));
+    bad = bad + expect_sec("sec: JSON unpaired low surrogate -> InvalidUnicode", parse_expect_err(libdata::core::Format::Json, "\"\\uDC00\"", [bor]lim, "invalid_unicode"));
+    bad = bad + expect_sec("sec: YAML unpaired high surrogate -> InvalidUnicode", parse_expect_err(libdata::core::Format::Yaml, "k: \"\\uD800\"\n", [bor]lim, "invalid_unicode"));
+    bad = bad + expect_sec("sec: YAML unpaired low surrogate -> InvalidUnicode", parse_expect_err(libdata::core::Format::Yaml, "k: \"\\uDC00\"\n", [bor]lim, "invalid_unicode"));
+
+    // Invalid UTF-8 byte sequences (overlong, truncated, CESU-8 surrogate, out-of-range) rejected by validate_utf8.
+    var[mut] bad_overlong: vec[u8] = {};
+    bad_overlong.push(libdata::core::to_u8(192));
+    bad_overlong.push(libdata::core::to_u8(175));
+    var[mut] bad_trunc: vec[u8] = {};
+    bad_trunc.push(libdata::core::to_u8(226));
+    bad_trunc.push(libdata::core::to_u8(130));
+    var[mut] bad_cesu8: vec[u8] = {};
+    bad_cesu8.push(libdata::core::to_u8(237));
+    bad_cesu8.push(libdata::core::to_u8(160));
+    bad_cesu8.push(libdata::core::to_u8(128));
+    var[mut] bad_oor: vec[u8] = {};
+    bad_oor.push(libdata::core::to_u8(244));
+    bad_oor.push(libdata::core::to_u8(144));
+    bad_oor.push(libdata::core::to_u8(128));
+    bad_oor.push(libdata::core::to_u8(128));
+    var[mut] v_over: bol = false;
+    libdata::core::validate_utf8([bor]bad_overlong) || on(e) { v_over = libdata::core::error_kind_name(e.kind) == "invalid_utf8"; };
+    var[mut] v_trunc: bol = false;
+    libdata::core::validate_utf8([bor]bad_trunc) || on(e) { v_trunc = libdata::core::error_kind_name(e.kind) == "invalid_utf8"; };
+    var[mut] v_cesu: bol = false;
+    libdata::core::validate_utf8([bor]bad_cesu8) || on(e) { v_cesu = libdata::core::error_kind_name(e.kind) == "invalid_utf8"; };
+    var[mut] v_oor: bol = false;
+    libdata::core::validate_utf8([bor]bad_oor) || on(e) { v_oor = libdata::core::error_kind_name(e.kind) == "invalid_utf8"; };
+    bad = bad + expect_sec("sec: overlong/truncated/CESU-8/out-of-range UTF-8 -> InvalidUtf8", v_over and v_trunc and v_cesu and v_oor);
+
+    // Invalid UTF-8 raw_bytes nodes rejected across all 5 text format encoders.
+    var[mut] rdoc: libdata::core::Doc = libdata::core::doc_new();
+    var sp0: libdata::core::Span = libdata::core::span_empty();
+    var raw_id: int = libdata::core::add_raw_bytes([mut, bor]rdoc, bad_cesu8, sp0);
+    var robj: int = libdata::core::add_object([mut, bor]rdoc, {}, sp0);
+    libdata::core::object_set([mut, bor]rdoc, robj, "k", sp0, raw_id) || on(_e) { bad = bad + 1; };
+    rdoc.root = robj;
+    var[mut] cdoc: libdata::core::Doc = libdata::core::doc_new();
+    var craw_id: int = libdata::core::add_raw_bytes([mut, bor]cdoc, bad_cesu8, sp0);
+    var crow: int = libdata::core::add_object([mut, bor]cdoc, {}, sp0);
+    libdata::core::object_set([mut, bor]cdoc, crow, "k", sp0, craw_id) || on(_e) { bad = bad + 1; };
+    var[mut] carrs: vec[int] = {};
+    carrs.push(crow);
+    cdoc.root = libdata::core::add_array([mut, bor]cdoc, [mov]carrs, sp0);
+
+    var[mut] rej_json: bol = false;
+    var _ej: str = libdata::format(libdata::core::Format::Json, [bor]rdoc, false) || on(e) { rej_json = libdata::core::error_kind_name(e.kind) == "invalid_utf8"; "" };
+    var[mut] rej_toml: bol = false;
+    var _et: str = libdata::format(libdata::core::Format::Toml, [bor]rdoc, false) || on(e) { rej_toml = libdata::core::error_kind_name(e.kind) == "invalid_utf8"; "" };
+    var[mut] rej_yaml: bol = false;
+    var _ey: str = libdata::format(libdata::core::Format::Yaml, [bor]rdoc, false) || on(e) { rej_yaml = libdata::core::error_kind_name(e.kind) == "invalid_utf8"; "" };
+    var[mut] rej_ini: bol = false;
+    var _ei: str = libdata::format(libdata::core::Format::Ini, [bor]rdoc, false) || on(e) { rej_ini = libdata::core::error_kind_name(e.kind) == "invalid_utf8"; "" };
+    var[mut] rej_csv: bol = false;
+    var _ec: str = libdata::format(libdata::core::Format::Csv, [bor]cdoc, false) || on(e) { rej_csv = libdata::core::error_kind_name(e.kind) == "invalid_utf8"; "" };
+    bad = bad + expect_sec("sec: non-UTF-8 raw_bytes rejected in JSON/TOML/YAML/INI/CSV", rej_json and rej_toml and rej_yaml and rej_ini and rej_csv);
+
+    // Bare CR in TOML comments, multiline strings, and line breaks.
+    bad = bad + expect_sec("sec: TOML bare CR in comment rejected", parse_expect_err(libdata::core::Format::Toml, "# bad\rcomment\na = 1\n", [bor]lim, "syntax"));
+    bad = bad + expect_sec("sec: TOML bare CR in multiline string rejected", parse_expect_err(libdata::core::Format::Toml, "a = \"\"\"x\ry\"\"\"\n", [bor]lim, "syntax"));
+    bad = bad + expect_sec("sec: TOML bare CR as line break rejected", parse_expect_err(libdata::core::Format::Toml, "a = 1\rb = 2\n", [bor]lim, "syntax"));
+
+    return bad;
+};
+
+pro test_security_all(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_security_yaml_bombs_and_cycles();
+    bad = bad + test_security_deep_nesting_and_limits();
+    bad = bad + test_security_unicode_utf8_and_cr();
+    return bad;
+};

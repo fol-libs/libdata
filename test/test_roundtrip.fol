@@ -1,0 +1,260 @@
+// Seeded deterministic cross-format roundtrip fuzzing (520+ random Doc trees) and root facade tests.
+
+pro expect_rt(label: str, ok: bol): int = {
+    if (ok) {
+        std::io::echo_str("ok   " + label);
+        return 0;
+    };
+    std::io::echo_str("FAIL " + label);
+    return 1;
+};
+
+typ Rng: rec = {
+    state: int,
+};
+
+// Deterministic 63-bit linear congruential step.
+pro rng_next(r[mut, bor]: Rng): int = {
+    var next: int = .wrapping_add(.wrapping_mul(r.state, 6364136223846793005), 1442695040888963407);
+    r.state = next;
+    return .bit_and(.ushr(next, 16), 2147483647);
+};
+
+pro rng_range(r[mut, bor]: Rng, bound: int): int = {
+    if (bound <= 1) { return 0; };
+    return rng_next(r) % bound;
+};
+
+pro rng_string(r[mut, bor]: Rng): str = {
+    var pick: int = rng_range(r, 16);
+    when(pick) {
+        case(0) { return ""; }
+        case(1) { return "hello"; }
+        case(2) { return "yes"; }
+        case(3) { return "no"; }
+        case(4) { return "on"; }
+        case(5) { return "off"; }
+        case(6) { return "null"; }
+        case(7) { return "true"; }
+        case(8) { return "123"; }
+        case(9) { return "quote\"and\\slash"; }
+        case(10) { return "line1\nline2\n"; }
+        case(11) { return "  leading\nline2"; }
+        case(12) { return "\n"; }
+        case(13) { return "a/b~c: d # e"; }
+        case(14) { return "caf\u00e9 \U0001F600"; }
+        * { return "plain_" + std::fmt::int_to_str(rng_range(r, 1000)); }
+    };
+    return "x";
+};
+
+pro rng_key(r[mut, bor]: Rng, idx: int): str = {
+    var pick: int = rng_range(r, 8);
+    var suf: str = std::fmt::int_to_str(idx);
+    when(pick) {
+        case(0) { return "k" + suf; }
+        case(1) { return "a.b_" + suf; }
+        case(2) { return "yes_" + suf; }
+        case(3) { return "k/1~2_" + suf; }
+        case(4) { return "spaced key " + suf; }
+        case(5) { return "dash-key_" + suf; }
+        case(6) { return "123_" + suf; }
+        * { return "field_" + suf; }
+    };
+    return "f_" + suf;
+};
+
+pro gen_node(
+    r[mut, bor]: Rng,
+    doc[mut, bor]: libdata::core::Doc,
+    depth: int,
+    allow_null: bol,
+    allow_dt: bol,
+): int = {
+    var sp: libdata::core::Span = libdata::core::span_empty();
+    var[mut] max_kind: int = 8;
+    if (depth >= 3) { max_kind = 6; };
+    var pick: int = rng_range(r, max_kind);
+    if (pick == 0) {
+        if (allow_null) { return libdata::core::add_null(doc, sp); };
+        return libdata::core::add_bool(doc, rng_range(r, 2) == 1, sp);
+    };
+    if (pick == 1) {
+        return libdata::core::add_bool(doc, rng_range(r, 2) == 1, sp);
+    };
+    if (pick == 2) {
+        var ip: int = rng_range(r, 6);
+        if (ip == 0) { return libdata::core::add_int(doc, 0, sp); };
+        if (ip == 1) { return libdata::core::add_int(doc, 0 - 1, sp); };
+        if (ip == 2) { return libdata::core::add_int(doc, libdata::core::int_min(), sp); };
+        if (ip == 3) { return libdata::core::add_int(doc, libdata::core::INT_MAX, sp); };
+        return libdata::core::add_int(doc, rng_range(r, 100000) - 50000, sp);
+    };
+    if (pick == 3) {
+        var fp: int = rng_range(r, 6);
+        if (fp == 0) { return libdata::core::add_flt(doc, 0.0, sp); };
+        if (fp == 1) { return libdata::core::add_flt(doc, libdata::core::neg_zero(), sp); };
+        if (fp == 2) { return libdata::core::add_flt(doc, 0.1, sp); };
+        if (fp == 3) { return libdata::core::add_flt(doc, 3.141592653589793, sp); };
+        if (fp == 4) { return libdata::core::add_flt(doc, .parse_flt("1e-10", 0.0), sp); };
+        return libdata::core::add_flt(doc, .flt_from_bits(1), sp);
+    };
+    if (pick == 4) {
+        return libdata::core::add_str(doc, rng_string(r), sp);
+    };
+    if (pick == 5) {
+        if (allow_dt) {
+            var dt: libdata::core::DateTime = libdata::core::datetime_parse("2024-02-29T12:34:56.5Z") || on(_e) {
+                return libdata::core::add_str(doc, "dt", sp);
+            };
+            return libdata::core::add_datetime(doc, dt, sp);
+        };
+        return libdata::core::add_str(doc, rng_string(r), sp);
+    };
+    if (pick == 6) {
+        var cnt: int = rng_range(r, 4);
+        var[mut] items: vec[int] = {};
+        var[mut] i: int = 0;
+        while (i < cnt) {
+            var cid: int = gen_node(r, doc, depth + 1, allow_null, allow_dt);
+            items.push(cid);
+            i = i + 1;
+        };
+        return libdata::core::add_array(doc, [mov]items, sp);
+    };
+    var cnt: int = rng_range(r, 4);
+    var oid: int = libdata::core::add_object(doc, {}, sp);
+    var[mut] i: int = 0;
+    while (i < cnt) {
+        var k: str = rng_key(r, i);
+        var vid: int = gen_node(r, doc, depth + 1, allow_null, allow_dt);
+        libdata::core::object_set(doc, oid, k, sp, vid) || on(_e) {};
+        i = i + 1;
+    };
+    return oid;
+};
+
+pro test_root_facade_and_convert(): int = {
+    var[mut] bad: int = 0;
+
+    // Extension detection (case-insensitive) + content sniffing.
+    var[mut] ext_ok: bol = true;
+    when(libdata::detect_format("config.TOML", "")) { on(f) { when(f) { is(libdata::core::Format::Toml) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("dir/app.yml", "")) { on(f) { when(f) { is(libdata::core::Format::Yaml) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("data.json5", "")) { on(f) { when(f) { is(libdata::core::Format::Json5) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("table.tsv", "")) { on(f) { when(f) { is(libdata::core::Format::Tsv) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("stdin", "  {\"a\": 1}")) { on(f) { when(f) { is(libdata::core::Format::Json) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("stdin", "---\na: 1\n")) { on(f) { when(f) { is(libdata::core::Format::Yaml) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    when(libdata::detect_format("stdin", "[node]\nname = \"x\"\n")) { on(f) { when(f) { is(libdata::core::Format::Toml) {} * { ext_ok = false; } }; } * { ext_ok = false; } };
+    bad = bad + expect_rt("facade: detect_format extensions + content sniffing", ext_ok);
+
+    // Cross-format convert chain: TOML -> JSON -> YAML -> TOML.
+    var t_src: str = "[svc]\nname = \"api\"\nports = [80, 443]\nenabled = true\n";
+    var j_out: str = libdata::convert(libdata::core::Format::Toml, libdata::core::Format::Json, t_src, true) || on(_e) { return bad + 1; };
+    var y_out: str = libdata::convert(libdata::core::Format::Json, libdata::core::Format::Yaml, j_out, false) || on(_e) { return bad + 1; };
+    var t_out: str = libdata::convert(libdata::core::Format::Yaml, libdata::core::Format::Toml, y_out, false) || on(_e) { return bad + 1; };
+    var d1: libdata::core::Doc = libdata::parse(libdata::core::Format::Toml, t_src) || on(_e) { return bad + 1; };
+    var d2: libdata::core::Doc = libdata::parse(libdata::core::Format::Toml, t_out) || on(_e) { return bad + 1; };
+    bad = bad + expect_rt("facade: TOML -> JSON -> YAML -> TOML convert roundtrip", libdata::core::doc_eq([bor]d1, d1.root, [bor]d2, d2.root));
+
+    // CSV -> JSON conversion.
+    var csv_json: str = libdata::convert(libdata::core::Format::Csv, libdata::core::Format::Json, "k,v\na,1\nb,2\n", false) || on(_e) { return bad + 1; };
+    bad = bad + expect_rt("facade: CSV -> JSON convert", csv_json == "[{\"k\":\"a\",\"v\":\"1\"},{\"k\":\"b\",\"v\":\"2\"}]");
+
+    return bad;
+};
+
+pro test_roundtrip_fuzz_520_trees(): int = {
+    var[mut] bad: int = 0;
+    var[mut] rng: Rng = { state = 133742091 };
+    var lim: libdata::core::Limits = libdata::core::limits_default();
+    var[mut] yblk_opts: libdata::yaml::YamlFmtOpts = libdata::yaml::fmt_default();
+    yblk_opts.prefer_block_scalars = true;
+
+    // 200 random trees across JSON (compact + pretty), YAML (normal + block), and canonical binary.
+    var[mut] json_yaml_ok: int = 0;
+    var[mut] t: int = 0;
+    while (t < 200) {
+        var[mut] doc: libdata::core::Doc = libdata::core::doc_new();
+        doc.root = gen_node([mut, bor]rng, [mut, bor]doc, 0, true, false);
+
+        var js: str = libdata::json::format([bor]doc, doc.root) || on(_e) { return bad + 1; };
+        var jd: libdata::core::Doc = libdata::json::parse(js) || on(_e) { return bad + 1; };
+        var jp: str = libdata::json::format_pretty([bor]doc, doc.root) || on(_e) { return bad + 1; };
+        var jpd: libdata::core::Doc = libdata::json::parse(jp) || on(_e) { return bad + 1; };
+
+        var ys: str = libdata::yaml::format([bor]doc, doc.root) || on(_e) { return bad + 1; };
+        var yd: libdata::core::Doc = libdata::yaml::parse(ys) || on(_e) { return bad + 1; };
+        var ybs: str = libdata::yaml::format_with([bor]doc, doc.root, [bor]yblk_opts) || on(_e) { return bad + 1; };
+        var ybd: libdata::core::Doc = libdata::yaml::parse(ybs) || on(_e) { return bad + 1; };
+
+        var cb: vec[u8] = libdata::core::to_canonical_bytes([bor]doc, doc.root, [bor]lim) || on(_e) { return bad + 1; };
+        var cd: libdata::core::Doc = libdata::core::from_canonical_bytes([bor]cb, [bor]lim) || on(_e) { return bad + 1; };
+
+        if (libdata::core::doc_eq([bor]doc, doc.root, [bor]jd, jd.root) and
+            libdata::core::doc_eq([bor]doc, doc.root, [bor]jpd, jpd.root) and
+            libdata::core::doc_eq([bor]doc, doc.root, [bor]yd, yd.root) and
+            libdata::core::doc_eq([bor]doc, doc.root, [bor]ybd, ybd.root) and
+            libdata::core::doc_eq([bor]doc, doc.root, [bor]cd, cd.root)) {
+            json_yaml_ok = json_yaml_ok + 1;
+        };
+        t = t + 1;
+    };
+    bad = bad + expect_rt("fuzz: 200 random trees roundtrip JSON/pretty/YAML/block/canonical", json_yaml_ok == 200);
+
+    // 200 random object-rooted non-null trees (with DateTime) across TOML and canonical binary.
+    var[mut] toml_ok: int = 0;
+    t = 0;
+    while (t < 200) {
+        var[mut] doc: libdata::core::Doc = libdata::core::doc_new();
+        var sp: libdata::core::Span = libdata::core::span_empty();
+        var root_obj: int = libdata::core::add_object([mut, bor]doc, {}, sp);
+        var kcnt: int = rng_range([mut, bor]rng, 5);
+        var[mut] ki: int = 0;
+        while (ki < kcnt) {
+            var k: str = rng_key([mut, bor]rng, ki);
+            var vid: int = gen_node([mut, bor]rng, [mut, bor]doc, 1, false, true);
+            libdata::core::object_set([mut, bor]doc, root_obj, k, sp, vid) || on(_e) {};
+            ki = ki + 1;
+        };
+        doc.root = root_obj;
+
+        var ts: str = libdata::toml::format([bor]doc, doc.root) || on(_e) { return bad + 1; };
+        var td: libdata::core::Doc = libdata::toml::parse(ts) || on(_e) { return bad + 1; };
+        var cb: vec[u8] = libdata::core::to_canonical_bytes([bor]doc, doc.root, [bor]lim) || on(_e) { return bad + 1; };
+        var cd: libdata::core::Doc = libdata::core::from_canonical_bytes([bor]cb, [bor]lim) || on(_e) { return bad + 1; };
+
+        if (libdata::core::doc_eq([bor]doc, doc.root, [bor]td, td.root) and
+            libdata::core::doc_eq([bor]doc, doc.root, [bor]cd, cd.root)) {
+            toml_ok = toml_ok + 1;
+        };
+        t = t + 1;
+    };
+    bad = bad + expect_rt("fuzz: 200 random object+DateTime trees roundtrip TOML/canonical", toml_ok == 200);
+
+    // 120 random (A, B) pairs verify apply_patch(A, diff_to_patch(A, B)) == B.
+    var[mut] diff_ok: int = 0;
+    t = 0;
+    while (t < 120) {
+        var[mut] da: libdata::core::Doc = libdata::core::doc_new();
+        da.root = gen_node([mut, bor]rng, [mut, bor]da, 0, true, false);
+        var[mut] db: libdata::core::Doc = libdata::core::doc_new();
+        db.root = gen_node([mut, bor]rng, [mut, bor]db, 0, true, false);
+        var ops: vec[libdata::merge::PatchOp] = libdata::merge::diff_to_patch([bor]da, [bor]db);
+        var patched: libdata::core::Doc = libdata::merge::apply_patch([bor]da, [bor]ops) || on(_e) { return bad + 1; };
+        if (libdata::core::doc_eq([bor]patched, patched.root, [bor]db, db.root)) {
+            diff_ok = diff_ok + 1;
+        };
+        t = t + 1;
+    };
+    bad = bad + expect_rt("fuzz: 120 random tree pairs verify diff -> apply_patch identity", diff_ok == 120);
+
+    return bad;
+};
+
+pro test_roundtrip_all(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_root_facade_and_convert();
+    bad = bad + test_roundtrip_fuzz_520_trees();
+    return bad;
+};

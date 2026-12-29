@@ -1,4 +1,4 @@
-// Top-level libdata library facade.
+// Top-level libdata library facade, format auto-detection, and unified parse/format/convert API.
 
 use std: pkg = {"std"};
 use[exp] core: loc = {"core"};
@@ -11,3 +11,232 @@ use[exp] query: loc = {"query"};
 use[exp] merge: loc = {"merge"};
 
 con[exp] VERSION: str = "0.1.0";
+
+fun ascii_lower(s: str): str = {
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    var[mut] out: vec[u8] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c >= 65 and c <= 90) {
+            out.push(core::to_u8(c + 32));
+        } else {
+            out.push(b[i]);
+        };
+        i = i + 1;
+    };
+    return .str_from_bytes([mov]out);
+};
+
+fun file_ext_lower(filename: str): str = {
+    var b: vec[u8] = .str_bytes(filename);
+    var n: int = .len(b);
+    var[mut] i: int = n - 1;
+    while (i >= 0) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 47 or c == 92) { return ""; };
+        if (c == 46) {
+            return ascii_lower(.str_from_bytes(core::bytes_slice([bor]b, i, n)));
+        };
+        i = i - 1;
+    };
+    return "";
+};
+
+// Detect structured data format from filename extension with content-sniffing fallback.
+fun[exp] detect_format(filename: str, sample: str): opt[core::Format] = {
+    var ext: str = file_ext_lower(filename);
+    if (ext == ".json") { return core::Format::Json; };
+    if (ext == ".jsonc") { return core::Format::Jsonc; };
+    if (ext == ".json5") { return core::Format::Json5; };
+    if (ext == ".toml") { return core::Format::Toml; };
+    if (ext == ".yaml" or ext == ".yml") { return core::Format::Yaml; };
+    if (ext == ".ini" or ext == ".cfg" or ext == ".conf") { return core::Format::Ini; };
+    if (ext == ".csv") { return core::Format::Csv; };
+    if (ext == ".tsv") { return core::Format::Tsv; };
+
+    var b: vec[u8] = .str_bytes(sample);
+    var n: int = .len(b);
+    var[mut] i: int = 0;
+    if (n >= 3 and core::u8_to_int(b[0]) == 239 and core::u8_to_int(b[1]) == 187 and core::u8_to_int(b[2]) == 191) {
+        i = 3;
+    };
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 32 or c == 9 or c == 10 or c == 13) { i = i + 1; } else { break; };
+    };
+    if (i >= n) { return nil; };
+
+    var first: int = core::u8_to_int(b[i]);
+    if (first == 123) { return core::Format::Json; };
+    if (first == 45 and i + 2 < n and core::u8_to_int(b[i + 1]) == 45 and core::u8_to_int(b[i + 2]) == 45) {
+        return core::Format::Yaml;
+    };
+    if (first == 91) {
+        // Distinguish JSON array from TOML/INI [section] header on first line.
+        var[mut] j: int = i + 1;
+        while (j < n and (core::u8_to_int(b[j]) == 32 or core::u8_to_int(b[j]) == 9)) { j = j + 1; };
+        if (j < n) {
+            var nx: int = core::u8_to_int(b[j]);
+            if (nx == 93 or nx == 34 or nx == 123 or nx == 45 or (nx >= 48 and nx <= 57)) {
+                return core::Format::Json;
+            };
+            if (nx == 91) {
+                // Could be [[aot]] in TOML or nested JSON array [[]].
+                var[mut] k: int = j + 1;
+                while (k < n and core::u8_to_int(b[k]) != 10 and core::u8_to_int(b[k]) != 13) {
+                    if (core::u8_to_int(b[k]) == 93 and k + 1 < n and core::u8_to_int(b[k + 1]) == 93) {
+                        var inner: str = .str_from_bytes(core::bytes_slice([bor]b, j + 1, k));
+                        if (std::strn::find(inner, ",") < 0 and std::strn::find(inner, "\"") < 0) {
+                            return core::Format::Toml;
+                        };
+                    };
+                    k = k + 1;
+                };
+                return core::Format::Json;
+            };
+        };
+        return core::Format::Toml;
+    };
+
+    // Inspect first line for key = val (TOML/INI) or key: val (YAML).
+    var[mut] le: int = i;
+    while (le < n and core::u8_to_int(b[le]) != 10 and core::u8_to_int(b[le]) != 13) {
+        le = le + 1;
+    };
+    var first_line: str = .str_from_bytes(core::bytes_slice([bor]b, i, le));
+    if (std::strn::find(first_line, " = ") >= 0) { return core::Format::Toml; };
+    if (std::strn::find(first_line, ": ") >= 0) { return core::Format::Yaml; };
+    return nil;
+};
+
+pro[exp] parse_with_limits(
+    fmt: core::Format,
+    text: str,
+    limits[bor]: core::Limits,
+): core::Doc / core::DataError = {
+    when(fmt) {
+        is(core::Format::Json) {
+            var[mut] o: json::JsonOpts = json::opts_strict();
+            o.limits = limits;
+            var d: core::Doc = json::parse_with(text, [bor]o) || report;
+            return d;
+        }
+        is(core::Format::Jsonc) {
+            var[mut] o: json::JsonOpts = json::opts_jsonc();
+            o.limits = limits;
+            var d: core::Doc = json::parse_with(text, [bor]o) || report;
+            return d;
+        }
+        is(core::Format::Json5) {
+            var[mut] o: json::JsonOpts = json::opts_json5();
+            o.limits = limits;
+            var d: core::Doc = json::parse_with(text, [bor]o) || report;
+            return d;
+        }
+        is(core::Format::Toml) {
+            var[mut] o: toml::TomlOpts = toml::opts_default();
+            o.limits = limits;
+            var d: core::Doc = toml::parse_with(text, [bor]o) || report;
+            return d;
+        }
+        is(core::Format::Yaml) {
+            var[mut] o: yaml::YamlOpts = yaml::opts_default();
+            o.limits = limits;
+            var d: core::Doc = yaml::parse_with(text, [bor]o) || report;
+            return d;
+        }
+        is(core::Format::Ini) {
+            var[mut] o: ini::IniOpts = ini::opts_default();
+            o.limits = limits;
+            var d: core::Doc = ini::parse_with(text, [bor]o) || report;
+            return d;
+        }
+        is(core::Format::Csv) {
+            var[mut] o: csv::CsvOpts = csv::opts_csv();
+            o.limits = limits;
+            var d: core::Doc = csv::parse_doc(text, [bor]o) || report;
+            return d;
+        }
+        is(core::Format::Tsv) {
+            var[mut] o: csv::CsvOpts = csv::opts_tsv();
+            o.limits = limits;
+            var d: core::Doc = csv::parse_doc(text, [bor]o) || report;
+            return d;
+        }
+        * {
+            report core::make_error(core::ErrorKind::UnsupportedInFormat, core::span_empty(), "", "unknown data format");
+        }
+    };
+    report core::make_error(core::ErrorKind::UnsupportedInFormat, core::span_empty(), "", "unknown data format");
+};
+
+pro[exp] parse(fmt: core::Format, text: str): core::Doc / core::DataError = {
+    var lim: core::Limits = core::limits_default();
+    var d: core::Doc = parse_with_limits(fmt, text, [bor]lim) || report;
+    return d;
+};
+
+pro[exp] format(fmt: core::Format, doc[bor]: core::Doc, pretty: bol): str / core::DataError = {
+    when(fmt) {
+        is(core::Format::Json) {
+            if (pretty) {
+                var s: str = json::format_pretty(doc, doc.root) || report;
+                return s;
+            };
+            var s: str = json::format(doc, doc.root) || report;
+            return s;
+        }
+        is(core::Format::Jsonc) {
+            if (pretty) {
+                var s: str = json::format_pretty(doc, doc.root) || report;
+                return s;
+            };
+            var s: str = json::format(doc, doc.root) || report;
+            return s;
+        }
+        is(core::Format::Json5) {
+            if (pretty) {
+                var s: str = json::format_pretty(doc, doc.root) || report;
+                return s;
+            };
+            var s: str = json::format(doc, doc.root) || report;
+            return s;
+        }
+        is(core::Format::Toml) {
+            var s: str = toml::format(doc, doc.root) || report;
+            return s;
+        }
+        is(core::Format::Yaml) {
+            var[mut] o: yaml::YamlFmtOpts = yaml::fmt_default();
+            o.prefer_block_scalars = pretty;
+            var s: str = yaml::format_with(doc, doc.root, [bor]o) || report;
+            return s;
+        }
+        is(core::Format::Ini) {
+            var s: str = ini::format(doc, doc.root) || report;
+            return s;
+        }
+        is(core::Format::Csv) {
+            var o: csv::CsvOpts = csv::opts_csv();
+            var s: str = csv::format_doc(doc, doc.root, [bor]o) || report;
+            return s;
+        }
+        is(core::Format::Tsv) {
+            var o: csv::CsvOpts = csv::opts_tsv();
+            var s: str = csv::format_doc(doc, doc.root, [bor]o) || report;
+            return s;
+        }
+        * {
+            report core::make_error(core::ErrorKind::UnsupportedInFormat, core::span_empty(), "", "unknown data format");
+        }
+    };
+    report core::make_error(core::ErrorKind::UnsupportedInFormat, core::span_empty(), "", "unknown data format");
+};
+
+pro[exp] convert(from: core::Format, to: core::Format, text: str, pretty: bol): str / core::DataError = {
+    var doc: core::Doc = parse(from, text) || report;
+    var out: str = format(to, [bor]doc, pretty) || report;
+    return out;
+};
