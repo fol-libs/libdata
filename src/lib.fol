@@ -3,5 +3,6 @@
 use std: pkg = {"std"};
 use[exp] core: loc = {"core"};
 use[exp] json: loc = {"json"};
+use[exp] toml: loc = {"toml"};
 
 con[exp] VERSION: str = "0.1.0";

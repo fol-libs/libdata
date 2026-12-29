@@ -1,0 +1,317 @@
+// Two-phase TOML 1.0 table arena enforcing explicit, implicit, dotted, inline, and AoT rules.
+
+con TENTRY_VALUE: int = 0;
+con TENTRY_TABLE: int = 1;
+con TENTRY_AOT: int = 2;
+
+typ TomlKeySeg: rec = {
+    name: str,
+    span: core::Span,
+};
+
+typ TomlEntry: rec = {
+    key: str,
+    key_span: core::Span,
+    kind: int,
+    doc_nid: int,
+    table_id: int,
+    table_ids: vec[int],
+    span: core::Span,
+};
+
+typ TomlTable: rec = {
+    entries: vec[TomlEntry],
+    defined: bol,
+    dotted: bol,
+    from_header: bol,
+    span: core::Span,
+};
+
+typ TomlArena: rec = {
+    tables: vec[TomlTable],
+};
+
+fun arena_new(): TomlArena = {
+    return { tables = {} };
+};
+
+pro arena_new_table(
+    ta[mut, bor]: TomlArena,
+    defined: bol,
+    dotted: bol,
+    from_header: bol,
+    sp: core::Span,
+): int = {
+    var tid: int = .len(ta.tables);
+    var tbl: TomlTable = {
+        entries = {},
+        defined = defined,
+        dotted = dotted,
+        from_header = from_header,
+        span = sp,
+    };
+    ta.tables.push([mov]tbl);
+    return tid;
+};
+
+fun arena_find_entry(ta[bor]: TomlArena, tid: int, key: str): int = {
+    var n: int = .len(ta.tables[tid].entries);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (ta.tables[tid].entries[i].key == key) { return i; };
+        i = i + 1;
+    };
+    return 0 - 1;
+};
+
+fun format_key_path(segs[bor]: vec[TomlKeySeg]): str = {
+    var n: int = .len(segs);
+    var[mut] out: str = "";
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (i > 0) { out = out + "."; };
+        out = out + segs[i].name;
+        i = i + 1;
+    };
+    return out;
+};
+
+// Descend one segment along a table header or dotted key path.
+pro arena_descend(
+    ta[mut, bor]: TomlArena,
+    tid: int,
+    seg: TomlKeySeg,
+    is_dotted: bol,
+    limits[bor]: core::Limits,
+    budget[mut, bor]: core::Budget,
+): int / core::DataError = {
+    var idx: int = arena_find_entry([bor]ta, tid, seg.name);
+    if (idx < 0) {
+        core::charge_bytes(budget, seg.span, seg.name, .len(seg.name)) || report;
+        var child: int = arena_new_table(ta, false, is_dotted, not is_dotted, seg.span);
+        var ent: TomlEntry = {
+            key = seg.name,
+            key_span = seg.span,
+            kind = TENTRY_TABLE,
+            doc_nid = core::none_id(),
+            table_id = child,
+            table_ids = {},
+            span = seg.span,
+        };
+        var[mut] tbl: TomlTable = ta.tables[tid];
+        tbl.entries.push([mov]ent);
+        var cnt: int = .len(tbl.entries);
+        ta.tables[tid] = [mov]tbl;
+        core::check_keys(limits, seg.span, seg.name, cnt) || report;
+        return child;
+    };
+    var ek: int = ta.tables[tid].entries[idx].kind;
+    if (ek == TENTRY_TABLE) {
+        var child: int = ta.tables[tid].entries[idx].table_id;
+        if (is_dotted) {
+            if (ta.tables[child].defined or ta.tables[child].from_header or not ta.tables[child].dotted) {
+                report core::make_error(
+                    core::ErrorKind::DuplicateKey,
+                    seg.span,
+                    seg.name,
+                    "dotted key cannot extend defined table '" + seg.name + "'",
+                );
+            };
+        };
+        return child;
+    };
+    if (ek == TENTRY_AOT and not is_dotted) {
+        var tn: int = .len(ta.tables[tid].entries[idx].table_ids);
+        return ta.tables[tid].entries[idx].table_ids[tn - 1];
+    };
+    report core::make_error(
+        core::ErrorKind::DuplicateKey,
+        seg.span,
+        seg.name,
+        "cannot traverse '" + seg.name + "' as a table",
+    );
+};
+
+// Apply a [table] or [[array_of_tables]] header, returning the active target table id.
+pro arena_apply_header(
+    ta[mut, bor]: TomlArena,
+    root_tid: int,
+    segs[bor]: vec[TomlKeySeg],
+    is_aot: bol,
+    header_span: core::Span,
+    limits[bor]: core::Limits,
+    budget[mut, bor]: core::Budget,
+): int / core::DataError = {
+    var kn: int = .len(segs);
+    core::check_depth(limits, header_span, format_key_path(segs), kn) || report;
+    var[mut] cur: int = root_tid;
+    var[mut] i: int = 0;
+    while (i < kn - 1) {
+        cur = arena_descend(ta, cur, segs[i], false, limits, budget) || report;
+        i = i + 1;
+    };
+    var last: TomlKeySeg = segs[kn - 1];
+    var full_path: str = format_key_path(segs);
+    var idx: int = arena_find_entry([bor]ta, cur, last.name);
+    if (idx < 0) {
+        core::charge_bytes(budget, last.span, full_path, .len(last.name)) || report;
+        var fresh: int = arena_new_table(ta, true, false, true, header_span);
+        var[mut] tbl: TomlTable = ta.tables[cur];
+        if (is_aot) {
+            var[mut] tids: vec[int] = {};
+            tids.push(fresh);
+            var ent: TomlEntry = {
+                key = last.name,
+                key_span = last.span,
+                kind = TENTRY_AOT,
+                doc_nid = core::none_id(),
+                table_id = core::none_id(),
+                table_ids = [mov]tids,
+                span = header_span,
+            };
+            tbl.entries.push([mov]ent);
+        } else {
+            var ent: TomlEntry = {
+                key = last.name,
+                key_span = last.span,
+                kind = TENTRY_TABLE,
+                doc_nid = core::none_id(),
+                table_id = fresh,
+                table_ids = {},
+                span = header_span,
+            };
+            tbl.entries.push([mov]ent);
+        };
+        var cnt: int = .len(tbl.entries);
+        ta.tables[cur] = [mov]tbl;
+        core::check_keys(limits, last.span, full_path, cnt) || report;
+        return fresh;
+    };
+
+    var ek: int = ta.tables[cur].entries[idx].kind;
+    if (ek == TENTRY_AOT and is_aot) {
+        var fresh: int = arena_new_table(ta, true, false, true, header_span);
+        var[mut] tbl: TomlTable = ta.tables[cur];
+        var[mut] ent: TomlEntry = tbl.entries[idx];
+        ent.table_ids.push(fresh);
+        ent.span = core::span_merge(ent.span, header_span);
+        tbl.entries[idx] = [mov]ent;
+        ta.tables[cur] = [mov]tbl;
+        return fresh;
+    };
+    if (ek == TENTRY_TABLE and not is_aot) {
+        var cid: int = ta.tables[cur].entries[idx].table_id;
+        if (not ta.tables[cid].defined and not ta.tables[cid].dotted) {
+            var[mut] ctbl: TomlTable = ta.tables[cid];
+            ctbl.defined = true;
+            ctbl.span = header_span;
+            ta.tables[cid] = [mov]ctbl;
+            var[mut] ptbl: TomlTable = ta.tables[cur];
+            var[mut] ent: TomlEntry = ptbl.entries[idx];
+            ent.key_span = last.span;
+            ent.span = header_span;
+            ptbl.entries[idx] = [mov]ent;
+            ta.tables[cur] = [mov]ptbl;
+            return cid;
+        };
+        report core::make_error(
+            core::ErrorKind::DuplicateKey,
+            last.span,
+            full_path,
+            "duplicate table definition '" + full_path + "'",
+        );
+    };
+    report core::make_error(
+        core::ErrorKind::DuplicateKey,
+        last.span,
+        full_path,
+        "cannot redefine '" + full_path + "' as a different kind",
+    );
+};
+
+// Insert a key = value pair (supporting dotted keys) into start_tid.
+pro arena_insert_value(
+    ta[mut, bor]: TomlArena,
+    start_tid: int,
+    segs[bor]: vec[TomlKeySeg],
+    doc_nid: int,
+    val_span: core::Span,
+    limits[bor]: core::Limits,
+    budget[mut, bor]: core::Budget,
+): non / core::DataError = {
+    var kn: int = .len(segs);
+    var[mut] cur: int = start_tid;
+    var[mut] i: int = 0;
+    while (i < kn - 1) {
+        cur = arena_descend(ta, cur, segs[i], true, limits, budget) || report;
+        i = i + 1;
+    };
+    var last: TomlKeySeg = segs[kn - 1];
+    var full_path: str = format_key_path(segs);
+    if (arena_find_entry([bor]ta, cur, last.name) >= 0) {
+        report core::make_error(
+            core::ErrorKind::DuplicateKey,
+            last.span,
+            full_path,
+            "duplicate key '" + full_path + "'",
+        );
+    };
+    core::charge_bytes(budget, last.span, full_path, .len(last.name)) || report;
+    var ent: TomlEntry = {
+        key = last.name,
+        key_span = last.span,
+        kind = TENTRY_VALUE,
+        doc_nid = doc_nid,
+        table_id = core::none_id(),
+        table_ids = {},
+        span = val_span,
+    };
+    var[mut] tbl: TomlTable = ta.tables[cur];
+    tbl.entries.push([mov]ent);
+    var cnt: int = .len(tbl.entries);
+    ta.tables[cur] = [mov]tbl;
+    core::check_keys(limits, last.span, full_path, cnt) || report;
+    return;
+};
+
+// Lower a TomlArena table tree into core::Doc preserving insertion order and spans.
+pro arena_lower_table(
+    ta[bor]: TomlArena,
+    tid: int,
+    doc[mut, bor]: core::Doc,
+    depth: int,
+    limits[bor]: core::Limits,
+    budget[mut, bor]: core::Budget,
+): int / core::DataError = {
+    var tbl_sp: core::Span = ta.tables[tid].span;
+    core::check_depth(limits, tbl_sp, "", depth) || report;
+    var track: bol = limits.track_spans;
+    var n: int = .len(ta.tables[tid].entries);
+    var[mut] pairs: vec[core::Pair] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        var ent: TomlEntry = ta.tables[tid].entries[i];
+        var[mut] vid: int = core::none_id();
+        if (ent.kind == TENTRY_VALUE) {
+            vid = ent.doc_nid;
+        } else if (ent.kind == TENTRY_TABLE) {
+            vid = arena_lower_table(ta, ent.table_id, doc, depth + 1, limits, budget) || report;
+        } else {
+            var[mut] items: vec[int] = {};
+            var tn: int = .len(ent.table_ids);
+            var[mut] j: int = 0;
+            while (j < tn) {
+                var elem_id: int = arena_lower_table(ta, ent.table_ids[j], doc, depth + 1, limits, budget) || report;
+                items.push(elem_id);
+                j = j + 1;
+            };
+            core::charge_node(budget, ent.span, ent.key, 0) || report;
+            vid = core::push_array(doc, [mov]items, ent.span, track);
+        };
+        var pr: core::Pair = { key = ent.key, key_span = ent.key_span, val = vid };
+        pairs.push([mov]pr);
+        i = i + 1;
+    };
+    core::charge_node(budget, tbl_sp, "", 0) || report;
+    return core::push_object(doc, [mov]pairs, tbl_sp, track);
+};

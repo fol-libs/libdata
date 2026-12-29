@@ -1,0 +1,235 @@
+// Conformance tests for libdata::toml (TOML v1.0.0 valid/invalid matrix + libvine diagnostics).
+
+pro expect_toml(label: str, ok: bol): int = {
+    if (ok) {
+        std::io::echo_str("ok   " + label);
+        return 0;
+    };
+    std::io::echo_str("FAIL " + label);
+    return 1;
+};
+
+pro toml_accepts(text: str): bol = {
+    var _d: libdata::core::Doc = libdata::toml::parse(text) || on(_e) { return false; };
+    return true;
+};
+
+pro toml_rejects_kind(text: str, expected_name: str): bol = {
+    var _d: libdata::core::Doc = libdata::toml::parse(text) || on(e) {
+        return libdata::core::error_kind_name(e.kind) == expected_name;
+    };
+    return false;
+};
+
+pro test_toml_scalars_and_strings(): int = {
+    var[mut] bad: int = 0;
+
+    var src: str =
+    "b_t = true\n" +
+    "b_f = false\n" +
+    "i_dec = 1_000_000\n" +
+    "i_neg = -9223372036854775808\n" +
+    "i_plus = +42\n" +
+    "i_hex = 0xdead_beef\n" +
+    "i_oct = 0o755\n" +
+    "i_bin = 0b1101_0110\n" +
+    "f_std = 3.14_15\n" +
+    "f_exp = 6.626e-34\n" +
+    "f_nz = -0.0\n" +
+    "f_inf = inf\n" +
+    "f_ninf = -inf\n" +
+    "f_nan = nan\n" +
+    "s_basic = \"hi\\n\\t\\u0041\\U0001F600\"\n" +
+    "s_lit = 'C:\\Users\\name'\n" +
+    "s_ml_basic = \"\"\"\nline1 \\\n   line2\"\"\"\"\"\n" +
+    "s_ml_lit = '''\nraw\\nline'''''\n" +
+    "dt_off = 1979-05-27 07:32:00.5-07:00\n" +
+    "dt_ldt = 1979-05-27T07:32:00\n" +
+    "dt_ld = 2024-02-29\n" +
+    "dt_lt = 07:32:00.123\n";
+
+    var doc: libdata::core::Doc = libdata::toml::parse(src) || on(_e) { return bad + 1; };
+
+    var[mut] i_dec: int = 0;
+    when(libdata::core::get_int([bor]doc, doc.root, "i_dec")) { on(v) { i_dec = v; } * {} };
+    var[mut] i_neg: int = 0;
+    when(libdata::core::get_int([bor]doc, doc.root, "i_neg")) { on(v) { i_neg = v; } * {} };
+    var[mut] i_hex: int = 0;
+    when(libdata::core::get_int([bor]doc, doc.root, "i_hex")) { on(v) { i_hex = v; } * {} };
+    var[mut] i_oct: int = 0;
+    when(libdata::core::get_int([bor]doc, doc.root, "i_oct")) { on(v) { i_oct = v; } * {} };
+    var[mut] i_bin: int = 0;
+    when(libdata::core::get_int([bor]doc, doc.root, "i_bin")) { on(v) { i_bin = v; } * {} };
+    bad = bad + expect_toml("toml: decimal/min/hex/oct/bin ints", i_dec == 1000000 and i_neg == libdata::core::int_min() and i_hex == 3735928559 and i_oct == 493 and i_bin == 214);
+
+    var[mut] nz_ok: bol = false;
+    when(libdata::core::get_flt([bor]doc, doc.root, "f_nz")) { on(v) { nz_ok = libdata::core::is_neg_zero(v); } * {} };
+    var[mut] inf_ok: bol = false;
+    when(libdata::core::get_flt([bor]doc, doc.root, "f_inf")) { on(v) { inf_ok = .is_inf(v) and v > 0.0; } * {} };
+    var[mut] ninf_ok: bol = false;
+    when(libdata::core::get_flt([bor]doc, doc.root, "f_ninf")) { on(v) { ninf_ok = .is_inf(v) and v < 0.0; } * {} };
+    var[mut] nan_ok: bol = false;
+    when(libdata::core::get_flt([bor]doc, doc.root, "f_nan")) { on(v) { nan_ok = .is_nan(v); } * {} };
+    bad = bad + expect_toml("toml: floats (-0.0, inf, -inf, nan)", nz_ok and inf_ok and ninf_ok and nan_ok);
+
+    var[mut] lit_ok: bol = false;
+    when(libdata::core::get_str([bor]doc, doc.root, "s_lit")) { on(s) { lit_ok = s == "C:\\Users\\name"; } * {} };
+    var[mut] mlb_ok: bol = false;
+    when(libdata::core::get_str([bor]doc, doc.root, "s_ml_basic")) { on(s) { mlb_ok = s == "line1 line2\"\""; } * {} };
+    var[mut] mll_ok: bol = false;
+    when(libdata::core::get_str([bor]doc, doc.root, "s_ml_lit")) { on(s) { mll_ok = s == "raw\\nline''"; } * {} };
+    bad = bad + expect_toml("toml: literal + multiline strings + trailing quotes", lit_ok and mlb_ok and mll_ok);
+
+    // All 4 RFC 3339 datetime kinds preserved as KIND_DATETIME.
+    var dt_off_id: int = libdata::core::get_key([bor]doc, doc.root, "dt_off");
+    var dt_ldt_id: int = libdata::core::get_key([bor]doc, doc.root, "dt_ldt");
+    var dt_ld_id: int = libdata::core::get_key([bor]doc, doc.root, "dt_ld");
+    var dt_lt_id: int = libdata::core::get_key([bor]doc, doc.root, "dt_lt");
+    bad = bad + expect_toml(
+        "toml: all 4 RFC 3339 kinds stored as KIND_DATETIME",
+        libdata::core::kind_of([bor]doc, dt_off_id) == libdata::core::KIND_DATETIME and
+        libdata::core::kind_of([bor]doc, dt_ldt_id) == libdata::core::KIND_DATETIME and
+        libdata::core::kind_of([bor]doc, dt_ld_id) == libdata::core::KIND_DATETIME and
+        libdata::core::kind_of([bor]doc, dt_lt_id) == libdata::core::KIND_DATETIME,
+    );
+
+    // Roundtrip format -> parse structural equality.
+    var emitted: str = libdata::toml::format([bor]doc, doc.root) || on(_e) { return bad + 1; };
+    var reparsed: libdata::core::Doc = libdata::toml::parse(emitted) || on(_e) { return bad + 1; };
+    bad = bad + expect_toml("toml: format -> parse roundtrip doc_eq", libdata::core::doc_eq([bor]doc, doc.root, [bor]reparsed, reparsed.root));
+
+    return bad;
+};
+
+pro test_toml_tables_and_invalid_matrix(): int = {
+    var[mut] bad: int = 0;
+
+    // Valid: implicit super-table defined later, dotted keys, nested AoT, inline table with dotted keys.
+    var valid_tbl: str =
+    "[a.b]\n" +
+    "x = 1\n" +
+    "[a]\n" +
+    "y = 2\n" +
+    "d.e = 3\n" +
+    "d.f = 4\n" +
+    "inl = { p.q = 10, p.r = 20 }\n" +
+    "[[items]]\n" +
+    "name = \"one\"\n" +
+    "[[items.sub]]\n" +
+    "k = 1\n" +
+    "[[items]]\n" +
+    "name = \"two\"\n";
+    var d: libdata::core::Doc = libdata::toml::parse(valid_tbl) || on(_e) { return bad + 1; };
+    var a_id: int = libdata::core::get_key([bor]d, d.root, "a");
+    var items_id: int = libdata::core::get_key([bor]d, d.root, "items");
+    bad = bad + expect_toml(
+        "toml valid: super-table + dotted + inline + nested AoT",
+        libdata::core::has_key([bor]d, a_id, "y") and libdata::core::len_of([bor]d, items_id) == 2,
+    );
+
+    // Invalid matrix (toml-test v1.0.0 rules).
+    bad = bad + expect_toml("toml invalid: duplicate key", toml_rejects_kind("a = 1\na = 2\n", "duplicate_key"));
+    bad = bad + expect_toml("toml invalid: duplicate table", toml_rejects_kind("[a]\nx = 1\n[a]\ny = 2\n", "duplicate_key"));
+    bad = bad + expect_toml("toml invalid: reopen dotted table as [a]", toml_rejects_kind("a.b = 1\n[a]\nc = 2\n", "duplicate_key"));
+    bad = bad + expect_toml("toml invalid: extend explicit [a.b] via dotted key in [a]", toml_rejects_kind("[a.b]\nx = 1\n[a]\nb.y = 2\n", "duplicate_key"));
+    bad = bad + expect_toml("toml invalid: extend implicit super-table via dotted key", toml_rejects_kind("[a.b.c]\nx = 1\n[a]\nb.y = 2\n", "duplicate_key"));
+    bad = bad + expect_toml("toml invalid: inline table immutable via dotted key", toml_rejects_kind("a = { b = 1 }\na.c = 2\n", "duplicate_key"));
+    bad = bad + expect_toml("toml invalid: inline table immutable via [table]", toml_rejects_kind("a = { b = 1 }\n[a]\nc = 2\n", "duplicate_key"));
+    bad = bad + expect_toml("toml invalid: inline table trailing comma", not toml_accepts("a = { b = 1, }\n"));
+    bad = bad + expect_toml("toml invalid: inline table newline", not toml_accepts("a = {\n b = 1 }\n"));
+    bad = bad + expect_toml("toml invalid: append AoT to static array", toml_rejects_kind("a = []\n[[a]]\nx = 1\n", "duplicate_key"));
+    bad = bad + expect_toml("toml invalid: redefine AoT as [table]", toml_rejects_kind("[[a]]\nx = 1\n[a]\ny = 2\n", "duplicate_key"));
+    bad = bad + expect_toml("toml invalid: surrogate \\uD800 rejected", toml_rejects_kind("s = \"\\uD800\"\n", "invalid_unicode"));
+    bad = bad + expect_toml("toml invalid: 6 closing quotes rejected", not toml_accepts("s = \"\"\"a\"\"\"\"\"\"\n"));
+    bad = bad + expect_toml("toml invalid: bare CR rejected", not toml_accepts("a = 1\rb = 2\n"));
+    bad = bad + expect_toml("toml invalid: leading zero int", toml_rejects_kind("a = 01\n", "invalid_number"));
+    bad = bad + expect_toml("toml invalid: signed hex +0x1", toml_rejects_kind("a = +0x1\n", "invalid_number"));
+    bad = bad + expect_toml("toml invalid: double underscore 1__2", toml_rejects_kind("a = 1__2\n", "invalid_number"));
+    bad = bad + expect_toml("toml invalid: float missing frac 1.", toml_rejects_kind("a = 1.\n", "invalid_number"));
+    bad = bad + expect_toml("toml invalid: i64 overflow", toml_rejects_kind("a = 9223372036854775808\n", "invalid_number"));
+    bad = bad + expect_toml("toml invalid: leap year 2023-02-29", toml_rejects_kind("d = 2023-02-29\n", "invalid_datetime"));
+
+    return bad;
+};
+
+pro test_toml_libvine_config_and_spans(): int = {
+    var[mut] bad: int = 0;
+
+    // Realistic libvine operator config verifying post-parse key and value Spans.
+    var cfg: str =
+    "[node]\n" +
+    "name = \"edge-01\"\n" +
+    "network_id = \"vine-main\"\n" +
+    "identity_path = \"/etc/vine/id.key\"\n" +
+    "\n" +
+    "[tun]\n" +
+    "name = \"vine0\"\n" +
+    "address = \"10.42.0.1\"\n" +
+    "prefix_len = 33\n" +
+    "mtu = 1420\n" +
+    "\n" +
+    "[[bootstrap_peers]]\n" +
+    "peer_id = \"peer-alpha\"\n" +
+    "address = \"203.0.113.10:51820\"\n" +
+    "\n" +
+    "[[allowed_peers]]\n" +
+    "peer_id = \"peer-beta\"\n" +
+    "prefix = \"10.42.0.2/32\"\n" +
+    "relay_capable = true\n" +
+    "\n" +
+    "[policy]\n" +
+    "strict_allowlist = true\n" +
+    "allow_relay = false\n" +
+    "allow_signaling_upgrade = true\n";
+
+    var doc: libdata::core::Doc = libdata::toml::parse(cfg) || on(_e) { return bad + 1; };
+    var tun_id: int = libdata::core::get_key([bor]doc, doc.root, "tun");
+    var plen_id: int = libdata::core::get_key([bor]doc, tun_id, "prefix_len");
+    var plen_vsp: libdata::core::Span = libdata::core::span_of([bor]doc, plen_id);
+    var[mut] plen_ksp: libdata::core::Span = libdata::core::span_empty();
+    when(libdata::core::key_span_of([bor]doc, tun_id, "prefix_len")) { on(sp) { plen_ksp = sp; } * {} };
+
+    bad = bad + expect_toml(
+        "toml libvine: [tun].prefix_len key_span line 9 col 1",
+        plen_ksp.line == 9 and plen_ksp.col == 1 and (plen_ksp.end - plen_ksp.start) == 10,
+    );
+    bad = bad + expect_toml(
+        "toml libvine: [tun].prefix_len val_span line 9 col 14",
+        plen_vsp.line == 9 and plen_vsp.col == 14 and (plen_vsp.end - plen_vsp.start) == 2,
+    );
+
+    var ap_id: int = libdata::core::get_key([bor]doc, doc.root, "allowed_peers");
+    var ap0: int = libdata::core::get_at([bor]doc, ap_id, 0);
+    var[mut] peer_id_ok: bol = false;
+    when(libdata::core::get_str([bor]doc, ap0, "peer_id")) { on(s) { peer_id_ok = s == "peer-beta"; } * {} };
+    bad = bad + expect_toml("toml libvine: [[allowed_peers]][0].peer_id", peer_id_ok);
+
+    // Emitter rejects KIND_NULL and non-object root.
+    var[mut] bad_doc: libdata::core::Doc = libdata::core::doc_new();
+    bad_doc.root = libdata::core::add_int([mut, bor]bad_doc, 1, libdata::core::span_empty());
+    var[mut] non_obj_rej: bol = false;
+    var _s1: str = libdata::toml::format([bor]bad_doc, bad_doc.root) || on(e) {
+        non_obj_rej = libdata::core::error_kind_name(e.kind) == "unsupported_in_format";
+        var[mut] null_doc: libdata::core::Doc = libdata::core::doc_new();
+        var sp0: libdata::core::Span = libdata::core::span_empty();
+        var nid: int = libdata::core::add_null([mut, bor]null_doc, sp0);
+        var oid: int = libdata::core::add_object([mut, bor]null_doc, {}, sp0);
+        libdata::core::object_set([mut, bor]null_doc, oid, "x", sp0, nid) || on(_e2) { bad = bad + 1; };
+        null_doc.root = oid;
+        var[mut] null_rej: bol = false;
+        var _s2: str = libdata::toml::format([bor]null_doc, null_doc.root) || on(e2) {
+            null_rej = libdata::core::error_kind_name(e2.kind) == "unsupported_in_format";
+            return bad + expect_toml("toml writer: rejects non-object root & KIND_NULL", non_obj_rej and null_rej);
+        };
+        return bad + 1;
+    };
+    return bad + 1;
+};
+
+pro test_toml_all(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_toml_scalars_and_strings();
+    bad = bad + test_toml_tables_and_invalid_matrix();
+    bad = bad + test_toml_libvine_config_and_spans();
+    return bad;
+};

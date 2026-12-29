@@ -1,0 +1,276 @@
+// Canonical TOML v1.0.0 emitter with section/[[array]] grouping and inline table support.
+
+fun is_toml_bare_key(name: str): bol = {
+    var b: vec[u8] = .str_bytes(name);
+    var n: int = .len(b);
+    if (n == 0) { return false; };
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (not is_bare_key_byte(core::u8_to_int(b[i]))) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+pro write_toml_quoted(s: str, out[mut, bor]: vec[u8]): non = {
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    out.push(core::to_u8(34));
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 34) { out.push(92); out.push(34); }
+        else if (c == 92) { out.push(92); out.push(92); }
+        else if (c == 8) { out.push(92); out.push(98); }
+        else if (c == 12) { out.push(92); out.push(102); }
+        else if (c == 10) { out.push(92); out.push(110); }
+        else if (c == 13) { out.push(92); out.push(114); }
+        else if (c == 9) { out.push(92); out.push(116); }
+        else if (c < 32 or c == 127) {
+            core::bytes_push_str(out, "\\u" + core::fmt_hex4_upper(c));
+        } else {
+            out.push(b[i]);
+        };
+        i = i + 1;
+    };
+    out.push(core::to_u8(34));
+    return;
+};
+
+// Check whether string can be emitted cleanly as a multiline basic string.
+fun can_emit_multiline(s: str): bol = {
+    if (std::strn::find(s, "\n") < 0) { return false; };
+    if (std::strn::find(s, "\"\"\"") >= 0) { return false; };
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 92 or c == 13 or (c < 32 and c != 9 and c != 10) or c == 127) { return false; };
+        i = i + 1;
+    };
+    if (n > 0 and core::u8_to_int(b[n - 1]) == 34) { return false; };
+    return true;
+};
+
+pro fmt_toml_key(name: str): str = {
+    if (is_toml_bare_key(name)) { return name; };
+    var[mut] out: vec[u8] = {};
+    write_toml_quoted(name, [mut, bor]out);
+    return .str_from_bytes([mov]out);
+};
+
+fun is_table_array(doc[bor]: core::Doc, nid: int): bol = {
+    if (doc.nodes[nid].kind != core::KIND_ARRAY) { return false; };
+    var n: int = .len(doc.nodes[nid].items);
+    if (n == 0) { return false; };
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (doc.nodes[doc.nodes[nid].items[i]].kind != core::KIND_OBJECT) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fun should_emit_inline_table(doc[bor]: core::Doc, nid: int, opts[bor]: TomlFmtOpts): bol = {
+    if (opts.inline_max_keys <= 0) { return false; };
+    if (doc.nodes[nid].kind != core::KIND_OBJECT) { return false; };
+    var n: int = .len(doc.nodes[nid].pairs);
+    if (n > opts.inline_max_keys) { return false; };
+    var[mut] i: int = 0;
+    while (i < n) {
+        var ck: int = doc.nodes[doc.nodes[nid].pairs[i].val].kind;
+        if (ck == core::KIND_OBJECT) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fun is_section_val(doc[bor]: core::Doc, nid: int, opts[bor]: TomlFmtOpts): bol = {
+    if (doc.nodes[nid].kind == core::KIND_OBJECT) {
+        return not should_emit_inline_table(doc, nid, opts);
+    };
+    return is_table_array(doc, nid);
+};
+
+pro write_toml_header(header[bor]: vec[str], is_aot: bol, out[mut, bor]: vec[u8]): non = {
+    if (.len(out) > 0) { out.push(core::to_u8(10)); };
+    if (is_aot) { core::bytes_push_str(out, "[["); } else { out.push(core::to_u8(91)); };
+    var n: int = .len(header);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (i > 0) { out.push(core::to_u8(46)); };
+        core::bytes_push_str(out, header[i]);
+        i = i + 1;
+    };
+    if (is_aot) { core::bytes_push_str(out, "]]\n"); } else { core::bytes_push_str(out, "]\n"); };
+    return;
+};
+
+pro write_toml_inline(
+    doc[bor]: core::Doc,
+    id: int,
+    depth: int,
+    in_inline_tbl: bol,
+    opts[bor]: TomlFmtOpts,
+    out[mut, bor]: vec[u8],
+): non / core::DataError = {
+    var sp: core::Span = core::span_of(doc, id);
+    core::check_depth([bor]opts.limits, sp, "", depth) || report;
+    if (id < 0 or id >= .len(doc.nodes)) {
+        report core::make_error(core::ErrorKind::IndexOutOfBounds, core::span_empty(), "", "invalid node id for TOML output");
+    };
+    var k: int = doc.nodes[id].kind;
+    when(k) {
+        case(core::KIND_NULL) {
+            report core::make_error(core::ErrorKind::UnsupportedInFormat, sp, "", "TOML cannot represent null");
+        }
+        case(core::KIND_BOOL) {
+            if (doc.nodes[id].bol_val) { core::bytes_push_str(out, "true"); }
+            else { core::bytes_push_str(out, "false"); };
+        }
+        case(core::KIND_INT) {
+            core::bytes_push_str(out, std::fmt::int_to_str(doc.nodes[id].int_val));
+        }
+        case(core::KIND_FLT) {
+            core::bytes_push_str(out, core::fmt_float_text(doc.nodes[id].flt_val));
+        }
+        case(core::KIND_STR) {
+            var[mut] s: str = "";
+            if (doc.nodes[id].is_raw_bytes) {
+                if (not core::is_valid_utf8([bor]doc.nodes[id].raw_bytes)) {
+                    report core::make_error(core::ErrorKind::InvalidUtf8, sp, "", "TOML strings must be valid UTF-8");
+                };
+                s = .str_from_bytes(doc.nodes[id].raw_bytes);
+            } else {
+                s = doc.nodes[id].str_val;
+            };
+            if (opts.prefer_multiline and not in_inline_tbl and can_emit_multiline(s)) {
+                core::bytes_push_str(out, "\"\"\"\n");
+                core::bytes_push_str(out, s);
+                core::bytes_push_str(out, "\"\"\"");
+            } else {
+                write_toml_quoted(s, out);
+            };
+        }
+        case(core::KIND_DATETIME) {
+            core::bytes_push_str(out, core::datetime_format([bor]doc.nodes[id].dt_val));
+        }
+        case(core::KIND_ARRAY) {
+            out.push(core::to_u8(91));
+            var n: int = .len(doc.nodes[id].items);
+            var[mut] i: int = 0;
+            while (i < n) {
+                if (i > 0) { core::bytes_push_str(out, ", "); };
+                write_toml_inline(doc, doc.nodes[id].items[i], depth + 1, in_inline_tbl, opts, out) || report;
+                i = i + 1;
+            };
+            out.push(core::to_u8(93));
+        }
+        case(core::KIND_OBJECT) {
+            var[mut] pairs: vec[core::Pair] = doc.nodes[id].pairs;
+            if (opts.sort_keys) { core::sort_pairs_utf8([mut, bor]pairs); };
+            var n: int = .len(pairs);
+            if (n == 0) {
+                core::bytes_push_str(out, "{}");
+            } else {
+                core::bytes_push_str(out, "{ ");
+                var[mut] i: int = 0;
+                while (i < n) {
+                    if (i > 0) { core::bytes_push_str(out, ", "); };
+                    core::bytes_push_str(out, fmt_toml_key(pairs[i].key));
+                    core::bytes_push_str(out, " = ");
+                    write_toml_inline(doc, pairs[i].val, depth + 1, true, opts, out) || report;
+                    i = i + 1;
+                };
+                core::bytes_push_str(out, " }");
+            };
+        }
+        * {
+            report core::make_error(core::ErrorKind::UnsupportedInFormat, sp, "", "unknown node kind");
+        }
+    };
+    core::check_encoded([bor]opts.limits, sp, "", .len(out)) || report;
+    return;
+};
+
+pro write_toml_table(
+    doc[bor]: core::Doc,
+    id: int,
+    header[mut, bor]: vec[str],
+    depth: int,
+    opts[bor]: TomlFmtOpts,
+    out[mut, bor]: vec[u8],
+): non / core::DataError = {
+    var sp: core::Span = core::span_of(doc, id);
+    core::check_depth([bor]opts.limits, sp, "", depth) || report;
+    var[mut] pairs: vec[core::Pair] = doc.nodes[id].pairs;
+    if (opts.sort_keys) { core::sort_pairs_utf8([mut, bor]pairs); };
+    var n: int = .len(pairs);
+
+    // Emit direct key = value entries first.
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (not is_section_val(doc, pairs[i].val, opts)) {
+            core::bytes_push_str(out, fmt_toml_key(pairs[i].key));
+            core::bytes_push_str(out, " = ");
+            write_toml_inline(doc, pairs[i].val, depth + 1, false, opts, out) || report;
+            out.push(core::to_u8(10));
+            core::check_encoded([bor]opts.limits, sp, "", .len(out)) || report;
+        };
+        i = i + 1;
+    };
+
+    // Emit nested [table] and [[array_of_tables]] sections.
+    i = 0;
+    while (i < n) {
+        var vid: int = pairs[i].val;
+        if (is_section_val(doc, vid, opts)) {
+            header.push(fmt_toml_key(pairs[i].key));
+            if (doc.nodes[vid].kind == core::KIND_OBJECT) {
+                var child_n: int = .len(doc.nodes[vid].pairs);
+                var[mut] has_direct: bol = child_n == 0;
+                var[mut] ci: int = 0;
+                while (ci < child_n) {
+                    if (not is_section_val(doc, doc.nodes[vid].pairs[ci].val, opts)) {
+                        has_direct = true;
+                        break;
+                    };
+                    ci = ci + 1;
+                };
+                if (has_direct) {
+                    write_toml_header([bor]header, false, out);
+                };
+                write_toml_table(doc, vid, header, depth + 1, opts, out) || report;
+            } else {
+                var an: int = .len(doc.nodes[vid].items);
+                var[mut] ai: int = 0;
+                while (ai < an) {
+                    write_toml_header([bor]header, true, out);
+                    write_toml_table(doc, doc.nodes[vid].items[ai], header, depth + 1, opts, out) || report;
+                    ai = ai + 1;
+                };
+            };
+            var _pop: opt[str] = header.pop();
+        };
+        i = i + 1;
+    };
+    return;
+};
+
+pro[exp] write_toml(
+    doc[bor]: core::Doc,
+    id: int,
+    opts[bor]: TomlFmtOpts,
+    out[mut, bor]: vec[u8],
+): non / core::DataError = {
+    if (id < 0 or id >= .len(doc.nodes)) {
+        report core::make_error(core::ErrorKind::IndexOutOfBounds, core::span_empty(), "", "invalid node id for TOML output");
+    };
+    if (doc.nodes[id].kind != core::KIND_OBJECT) {
+        report core::make_error(core::ErrorKind::UnsupportedInFormat, core::span_of(doc, id), "", "TOML root document must be an object");
+    };
+    var[mut] header: vec[str] = {};
+    write_toml_table(doc, id, [mut, bor]header, 0, opts, out) || report;
+    return;
+};

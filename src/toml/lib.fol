@@ -1,0 +1,50 @@
+// TOML v1.0.0 parser and canonical emitter facade.
+
+use std: pkg = {"std"};
+use core: loc = {"../core"};
+
+typ[exp] TomlOpts: rec = {
+    allow_bom: bol,
+    limits: core::Limits,
+};
+
+typ[exp] TomlFmtOpts: rec = {
+    sort_keys: bol,
+    prefer_multiline: bol,
+    inline_max_keys: int,
+    limits: core::Limits,
+};
+
+fun[exp] opts_default(): TomlOpts = {
+    return {
+        allow_bom = true,
+        limits = core::limits_default(),
+    };
+};
+
+fun[exp] fmt_default(): TomlFmtOpts = {
+    return {
+        sort_keys = false,
+        prefer_multiline = false,
+        inline_max_keys = 0,
+        limits = core::limits_default(),
+    };
+};
+
+pro[exp] parse(text: str): core::Doc / core::DataError = {
+    var opts: TomlOpts = opts_default();
+    var doc: core::Doc = parse_with(text, [bor]opts) || report;
+    return doc;
+};
+
+pro[exp] format(doc[bor]: core::Doc, id: int): str / core::DataError = {
+    var opts: TomlFmtOpts = fmt_default();
+    var s: str = format_with(doc, id, [bor]opts) || report;
+    return s;
+};
+
+pro[exp] format_with(doc[bor]: core::Doc, id: int, opts[bor]: TomlFmtOpts): str / core::DataError = {
+    var[mut] out: vec[u8] = {};
+    write_toml(doc, id, opts, [mut, bor]out) || report;
+    return .str_from_bytes([mov]out);
+};
