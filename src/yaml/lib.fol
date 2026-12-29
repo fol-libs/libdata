@@ -1,0 +1,60 @@
+// YAML 1.2.2 Core Schema parser (single and multi-document) and emitter facade.
+
+use std: pkg = {"std"};
+use core: loc = {"../core"};
+
+typ[exp] YamlOpts: rec = {
+    allow_bom: bol,
+    duplicate_keys: core::DupKeyPolicy,
+    resolve_aliases: bol,
+    parse_datetimes: bol,
+    limits: core::Limits,
+};
+
+typ[exp] YamlFmtOpts: rec = {
+    indent: int,
+    sort_keys: bol,
+    prefer_block_scalars: bol,
+    explicit_doc_start: bol,
+    quote_yaml11_booleans: bol,
+    limits: core::Limits,
+};
+
+fun[exp] opts_default(): YamlOpts = {
+    return {
+        allow_bom = true,
+        duplicate_keys = core::DupKeyPolicy::Reject,
+        resolve_aliases = true,
+        parse_datetimes = false,
+        limits = core::limits_default(),
+    };
+};
+
+fun[exp] fmt_default(): YamlFmtOpts = {
+    return {
+        indent = 2,
+        sort_keys = false,
+        prefer_block_scalars = false,
+        explicit_doc_start = false,
+        quote_yaml11_booleans = true,
+        limits = core::limits_default(),
+    };
+};
+
+pro[exp] parse(text: str): core::Doc / core::DataError = {
+    var opts: YamlOpts = opts_default();
+    var doc: core::Doc = parse_with(text, [bor]opts) || report;
+    return doc;
+};
+
+pro[exp] parse_all(text: str): vec[core::Doc] / core::DataError = {
+    var opts: YamlOpts = opts_default();
+    var docs: vec[core::Doc] = parse_all_with(text, [bor]opts) || report;
+    return docs;
+};
+
+pro[exp] format(doc[bor]: core::Doc, id: int): str / core::DataError = {
+    var opts: YamlFmtOpts = fmt_default();
+    var s: str = format_with(doc, id, [bor]opts) || report;
+    return s;
+};

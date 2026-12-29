@@ -1,0 +1,661 @@
+// YAML 1.2.2 block/flow parser with bounded anchors/aliases, cycle detection, and multi-doc support.
+
+typ YamlAnchor: rec = {
+    name: str,
+    node_id: int,
+};
+
+typ YamlState: rec = {
+    anchors: vec[YamlAnchor],
+    active_anchors: vec[str],
+    budget: core::Budget,
+};
+
+fun state_new(limits: core::Limits, input_bytes: int): YamlState = {
+    return {
+        anchors = {},
+        active_anchors = {},
+        budget = core::budget_new(limits, input_bytes),
+    };
+};
+
+fun is_active_anchor(st[bor]: YamlState, name: str): bol = {
+    var n: int = .len(st.active_anchors);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (st.active_anchors[i] == name) { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+fun find_anchor(st[bor]: YamlState, name: str): int = {
+    var n: int = .len(st.anchors);
+    var[mut] i: int = n - 1;
+    while (i >= 0) {
+        if (st.anchors[i].name == name) { return st.anchors[i].node_id; };
+        i = i - 1;
+    };
+    return core::none_id();
+};
+
+pro register_anchor(st[mut, bor]: YamlState, name: str, node_id: int): non = {
+    if (.len(name) == 0) { return; };
+    var a: YamlAnchor = { name = name, node_id = node_id };
+    st.anchors.push([mov]a);
+    return;
+};
+
+// Insert a key/value pair into a YAML mapping honoring DupKeyPolicy and Limits.
+pro insert_yaml_pair(
+    pairs[mut, bor]: vec[core::Pair],
+    collected[mut, bor]: vec[bol],
+    key: str,
+    key_span: core::Span,
+    val_id: int,
+    opts[bor]: YamlOpts,
+    st[mut, bor]: YamlState,
+    doc[mut, bor]: core::Doc,
+): non / core::DataError = {
+    var[mut] dup_idx: int = 0 - 1;
+    var n: int = .len(pairs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (pairs[i].key == key) {
+            dup_idx = i;
+            break;
+        };
+        i = i + 1;
+    };
+    if (dup_idx >= 0) {
+        when(opts.duplicate_keys) {
+            is(core::DupKeyPolicy::Reject) {
+                report core::make_error(core::ErrorKind::DuplicateKey, key_span, key, "duplicate YAML mapping key: " + key);
+            }
+            is(core::DupKeyPolicy::LastWins) {
+                pairs[dup_idx] = { key = key, key_span = key_span, val = val_id };
+            }
+            is(core::DupKeyPolicy::FirstWins) {}
+            is(core::DupKeyPolicy::CollectArray) {
+                if (collected[dup_idx]) {
+                    core::array_push(doc, pairs[dup_idx].val, val_id) || report;
+                } else {
+                    var[mut] arr_items: vec[int] = {};
+                    arr_items.push(pairs[dup_idx].val);
+                    arr_items.push(val_id);
+                    core::charge_node([mut, bor]st.budget, key_span, key, 0) || report;
+                    var arr_id: int = core::push_array(doc, [mov]arr_items, key_span, opts.limits.track_spans);
+                    pairs[dup_idx] = { key = key, key_span = pairs[dup_idx].key_span, val = arr_id };
+                    collected[dup_idx] = true;
+                };
+            }
+            * {}
+        };
+        return;
+    };
+    core::charge_bytes([mut, bor]st.budget, key_span, key, .len(key)) || report;
+    var pr: core::Pair = { key = key, key_span = key_span, val = val_id };
+    pairs.push([mov]pr);
+    collected.push(false);
+    core::check_keys([bor]opts.limits, key_span, key, .len(pairs)) || report;
+    return;
+};
+
+// Resolve *alias with cycle detection and bounded expansion budget.
+pro resolve_alias(
+    src[bor]: vec[u8],
+    p[mut, bor]: YamlPos,
+    opts[bor]: YamlOpts,
+    st[mut, bor]: YamlState,
+    doc[mut, bor]: core::Doc,
+    depth: int,
+): int / core::DataError = {
+    var start: int = p.pos;
+    var sl: int = p.line;
+    var sc: int = p.col;
+    var name: str = read_anchor_token(src, p) || report;
+    var sp: core::Span = ypos_span([bor]p, start, sl, sc);
+
+    if (is_active_anchor([bor]st, name)) {
+        report core::make_error(core::ErrorKind::CyclicAlias, sp, name, "cyclic YAML alias *" + name);
+    };
+    var target: int = find_anchor([bor]st, name);
+    if (target < 0) {
+        report core::make_error(core::ErrorKind::Syntax, sp, name, "undefined YAML alias *" + name);
+    };
+    if (not opts.resolve_aliases) {
+        core::charge_node([mut, bor]st.budget, sp, name, .len(name) + 1) || report;
+        return core::push_str(doc, "*" + name, sp, opts.limits.track_spans);
+    };
+    // Clone from a snapshot of doc to avoid aliasing doc[bor] and doc[mut, bor] simultaneously.
+    var snap: core::Doc = doc;
+    var cloned: int = core::clone_subtree_budgeted(
+        doc,
+        [bor]snap,
+        target,
+        depth,
+        true,
+        [mut, bor]st.budget,
+        sp,
+        name,
+    ) || report;
+    return cloned;
+};
+
+typ YamlProps: rec = {
+    anchor: str,
+    tag: str,
+    has_props: bol,
+};
+
+// Parse optional &anchor and !!tag properties in either order.
+pro parse_node_props(src[bor]: vec[u8], p[mut, bor]: YamlPos, in_flow: bol): YamlProps / core::DataError = {
+    var[mut] anchor: str = "";
+    var[mut] tag: str = "";
+    var[mut] any: bol = false;
+    while (true) {
+        var b: int = ypos_peek(src, [bor]p);
+        if (b == 38 and .len(anchor) == 0) {
+            anchor = read_anchor_token(src, p) || report;
+            any = true;
+            if (in_flow) { skip_flow_ws(src, p); } else { ypos_skip_inline_ws(src, p); };
+        } else if (b == 33 and .len(tag) == 0) {
+            tag = read_tag_token(src, p) || report;
+            any = true;
+            if (in_flow) { skip_flow_ws(src, p); } else { ypos_skip_inline_ws(src, p); };
+        } else {
+            break;
+        };
+    };
+    return { anchor = anchor, tag = tag, has_props = any };
+};
+
+// Parse a flow sequence [ a, b, ] or flow mapping { k: v, }.
+pro parse_flow_node(
+    src[bor]: vec[u8],
+    p[mut, bor]: YamlPos,
+    opts[bor]: YamlOpts,
+    st[mut, bor]: YamlState,
+    doc[mut, bor]: core::Doc,
+    depth: int,
+): int / core::DataError = {
+    skip_flow_ws(src, p);
+    var sp0: core::Span = ypos_here(src, [bor]p);
+    core::check_depth([bor]opts.limits, sp0, "", depth) || report;
+
+    var props: YamlProps = parse_node_props(src, p, true) || report;
+    if (.len(props.anchor) > 0) {
+        st.active_anchors.push(props.anchor);
+    };
+    var b: int = ypos_peek(src, [bor]p);
+    var[mut] res: int = core::none_id();
+
+    if (b == 42) {
+        res = resolve_alias(src, p, opts, st, doc, depth) || report;
+    } else if (b == 91) {
+        var start: int = p.pos;
+        var sl: int = p.line;
+        var sc: int = p.col;
+        var _ob: int = ypos_bump(src, p);
+        var[mut] items: vec[int] = {};
+        while (true) {
+            skip_flow_ws(src, p);
+            if (ypos_peek(src, [bor]p) == 93) {
+                var _cb: int = ypos_bump(src, p);
+                break;
+            };
+            if (ypos_peek(src, [bor]p) < 0) {
+                report core::make_error(core::ErrorKind::UnexpectedEof, ypos_here(src, [bor]p), "", "unterminated flow sequence");
+            };
+            var elem: int = parse_flow_node(src, p, opts, st, doc, depth + 1) || report;
+            items.push(elem);
+            skip_flow_ws(src, p);
+            var sep: int = ypos_peek(src, [bor]p);
+            if (sep == 44) {
+                var _cm: int = ypos_bump(src, p);
+            } else if (sep == 93) {
+                var _cb: int = ypos_bump(src, p);
+                break;
+            } else {
+                report core::make_error(core::ErrorKind::Syntax, ypos_here(src, [bor]p), "", "expected ',' or ']' in flow sequence");
+            };
+        };
+        var sp: core::Span = ypos_span([bor]p, start, sl, sc);
+        core::charge_node([mut, bor]st.budget, sp, "", 0) || report;
+        res = core::push_array(doc, [mov]items, sp, opts.limits.track_spans);
+    } else if (b == 123) {
+        var start: int = p.pos;
+        var sl: int = p.line;
+        var sc: int = p.col;
+        var _ob: int = ypos_bump(src, p);
+        var[mut] pairs: vec[core::Pair] = {};
+        var[mut] collected: vec[bol] = {};
+        while (true) {
+            skip_flow_ws(src, p);
+            if (ypos_peek(src, [bor]p) == 125) {
+                var _cb: int = ypos_bump(src, p);
+                break;
+            };
+            if (ypos_peek(src, [bor]p) < 0) {
+                report core::make_error(core::ErrorKind::UnexpectedEof, ypos_here(src, [bor]p), "", "unterminated flow mapping");
+            };
+            var kb: int = ypos_peek(src, [bor]p);
+            var[mut] ktok: YamlScalarTok = { text = "", quoted = false, span = core::span_empty() };
+            if (kb == 39) {
+                ktok = parse_single_quoted(src, p) || report;
+            } else if (kb == 34) {
+                ktok = parse_double_quoted(src, p) || report;
+            } else {
+                ktok = parse_plain_scalar(src, p, 0 - 1, true, false);
+            };
+            skip_flow_ws(src, p);
+            var[mut] vid: int = core::none_id();
+            if (ypos_peek(src, [bor]p) == 58) {
+                var _cl: int = ypos_bump(src, p);
+                skip_flow_ws(src, p);
+                var vb: int = ypos_peek(src, [bor]p);
+                if (vb == 44 or vb == 125) {
+                    core::charge_node([mut, bor]st.budget, ktok.span, "", 0) || report;
+                    vid = core::push_null(doc, ktok.span, opts.limits.track_spans);
+                } else {
+                    vid = parse_flow_node(src, p, opts, st, doc, depth + 1) || report;
+                };
+            } else {
+                core::charge_node([mut, bor]st.budget, ktok.span, "", 0) || report;
+                vid = core::push_null(doc, ktok.span, opts.limits.track_spans);
+            };
+            insert_yaml_pair([mut, bor]pairs, [mut, bor]collected, ktok.text, ktok.span, vid, opts, st, doc) || report;
+            skip_flow_ws(src, p);
+            var sep: int = ypos_peek(src, [bor]p);
+            if (sep == 44) {
+                var _cm: int = ypos_bump(src, p);
+            } else if (sep == 125) {
+                var _cb: int = ypos_bump(src, p);
+                break;
+            } else {
+                report core::make_error(core::ErrorKind::Syntax, ypos_here(src, [bor]p), "", "expected ',' or '}' in flow mapping");
+            };
+        };
+        var sp: core::Span = ypos_span([bor]p, start, sl, sc);
+        core::charge_node([mut, bor]st.budget, sp, "", 0) || report;
+        res = core::push_object(doc, [mov]pairs, sp, opts.limits.track_spans);
+    } else if (b == 39) {
+        var tok: YamlScalarTok = parse_single_quoted(src, p) || report;
+        res = resolve_yaml_scalar([bor]tok, props.tag, opts, [mut, bor]st.budget, doc) || report;
+    } else if (b == 34) {
+        var tok: YamlScalarTok = parse_double_quoted(src, p) || report;
+        res = resolve_yaml_scalar([bor]tok, props.tag, opts, [mut, bor]st.budget, doc) || report;
+    } else {
+        var tok: YamlScalarTok = parse_plain_scalar(src, p, 0 - 1, true, false);
+        res = resolve_yaml_scalar([bor]tok, props.tag, opts, [mut, bor]st.budget, doc) || report;
+    };
+
+    if (.len(props.anchor) > 0) {
+        var _pop: opt[str] = st.active_anchors.pop();
+        register_anchor(st, props.anchor, res);
+    };
+    return res;
+};
+
+// Parse a YAML block sequence starting at seq_indent.
+pro parse_block_seq(
+    src[bor]: vec[u8],
+    p[mut, bor]: YamlPos,
+    seq_indent: int,
+    opts[bor]: YamlOpts,
+    st[mut, bor]: YamlState,
+    doc[mut, bor]: core::Doc,
+    depth: int,
+): int / core::DataError = {
+    var start: int = p.pos;
+    var sl: int = p.line;
+    var sc: int = p.col;
+    var[mut] items: vec[int] = {};
+
+    while (true) {
+        skip_blank_and_comments(src, p);
+        if (ypos_peek(src, [bor]p) < 0 or is_doc_start(src, [bor]p) or is_doc_end(src, [bor]p)) {
+            break;
+        };
+        var ind: int = p.col - 1;
+        if (ind != seq_indent or not is_block_seq_entry(src, [bor]p)) {
+            break;
+        };
+        var dash_sp: core::Span = ypos_here(src, [bor]p);
+        var _dash: int = ypos_bump(src, p);
+        ypos_skip_inline_ws(src, p);
+        var nb: int = ypos_peek(src, [bor]p);
+        if (nb == 35) { ypos_skip_comment(src, p); nb = ypos_peek(src, [bor]p); };
+        if (is_yaml_break(nb)) {
+            if (nb == 10 or nb == 13) { var _nl: int = ypos_bump(src, p); };
+            var save: YamlPos = p;
+            skip_blank_and_comments(src, p);
+            var next_b: int = ypos_peek(src, [bor]p);
+            var next_ind: int = p.col - 1;
+            if (next_b < 0 or is_doc_start(src, [bor]p) or is_doc_end(src, [bor]p) or next_ind <= seq_indent) {
+                p = save;
+                core::charge_node([mut, bor]st.budget, dash_sp, "", 0) || report;
+                items.push(core::push_null(doc, dash_sp, opts.limits.track_spans));
+            } else {
+                var elem: int = parse_block_node(src, p, seq_indent, opts, st, doc, depth + 1) || report;
+                items.push(elem);
+            };
+        } else {
+            var item_ind: int = p.col - 1;
+            var elem: int = parse_block_node_at(src, p, seq_indent, item_ind, opts, st, doc, depth + 1) || report;
+            items.push(elem);
+        };
+    };
+
+    var sp: core::Span = ypos_span([bor]p, start, sl, sc);
+    core::charge_node([mut, bor]st.budget, sp, "", 0) || report;
+    return core::push_array(doc, [mov]items, sp, opts.limits.track_spans);
+};
+
+// Parse a YAML block mapping starting at map_indent.
+pro parse_block_map(
+    src[bor]: vec[u8],
+    p[mut, bor]: YamlPos,
+    map_indent: int,
+    opts[bor]: YamlOpts,
+    st[mut, bor]: YamlState,
+    doc[mut, bor]: core::Doc,
+    depth: int,
+): int / core::DataError = {
+    var start: int = p.pos;
+    var sl: int = p.line;
+    var sc: int = p.col;
+    var[mut] pairs: vec[core::Pair] = {};
+    var[mut] collected: vec[bol] = {};
+
+    while (true) {
+        skip_blank_and_comments(src, p);
+        if (ypos_peek(src, [bor]p) < 0 or is_doc_start(src, [bor]p) or is_doc_end(src, [bor]p)) {
+            break;
+        };
+        var ind: int = p.col - 1;
+        if (ind != map_indent or not line_has_block_mapping_colon(src, [bor]p)) {
+            break;
+        };
+
+        var[mut] ktok: YamlScalarTok = { text = "", quoted = false, span = core::span_empty() };
+        if (is_explicit_key(src, [bor]p)) {
+            var _q: int = ypos_bump(src, p);
+            ypos_skip_inline_ws(src, p);
+            if (is_yaml_break(ypos_peek(src, [bor]p))) {
+                ypos_skip_to_next_line(src, p);
+                skip_blank_and_comments(src, p);
+            };
+            var kb: int = ypos_peek(src, [bor]p);
+            if (kb == 39) { ktok = parse_single_quoted(src, p) || report; }
+            else if (kb == 34) { ktok = parse_double_quoted(src, p) || report; }
+            else { ktok = parse_plain_scalar(src, p, map_indent, false, true); };
+            ypos_skip_to_next_line(src, p);
+            skip_blank_and_comments(src, p);
+            var[mut] vid: int = core::none_id();
+            if (p.col - 1 == map_indent and ypos_peek(src, [bor]p) == 58 and is_yaml_ws_or_break(ypos_peek_at(src, [bor]p, 1))) {
+                var _cl: int = ypos_bump(src, p);
+                vid = parse_map_value(src, p, map_indent, ktok.span, opts, st, doc, depth) || report;
+            } else {
+                core::charge_node([mut, bor]st.budget, ktok.span, "", 0) || report;
+                vid = core::push_null(doc, ktok.span, opts.limits.track_spans);
+            };
+            insert_yaml_pair([mut, bor]pairs, [mut, bor]collected, ktok.text, ktok.span, vid, opts, st, doc) || report;
+        } else {
+            var kb: int = ypos_peek(src, [bor]p);
+            if (kb == 39) {
+                ktok = parse_single_quoted(src, p) || report;
+            } else if (kb == 34) {
+                ktok = parse_double_quoted(src, p) || report;
+            } else {
+                ktok = parse_plain_scalar(src, p, map_indent, false, true);
+            };
+            ypos_skip_inline_ws(src, p);
+            if (ypos_peek(src, [bor]p) != 58) {
+                report core::make_error(core::ErrorKind::Syntax, ypos_here(src, [bor]p), ktok.text, "expected ':' after YAML mapping key");
+            };
+            var _cl: int = ypos_bump(src, p);
+            var vid: int = parse_map_value(src, p, map_indent, ktok.span, opts, st, doc, depth) || report;
+            insert_yaml_pair([mut, bor]pairs, [mut, bor]collected, ktok.text, ktok.span, vid, opts, st, doc) || report;
+        };
+    };
+
+    var sp: core::Span = ypos_span([bor]p, start, sl, sc);
+    core::charge_node([mut, bor]st.budget, sp, "", 0) || report;
+    return core::push_object(doc, [mov]pairs, sp, opts.limits.track_spans);
+};
+
+// Parse the value following ':' in a block mapping entry.
+pro parse_map_value(
+    src[bor]: vec[u8],
+    p[mut, bor]: YamlPos,
+    map_indent: int,
+    key_span: core::Span,
+    opts[bor]: YamlOpts,
+    st[mut, bor]: YamlState,
+    doc[mut, bor]: core::Doc,
+    depth: int,
+): int / core::DataError = {
+    ypos_skip_inline_ws(src, p);
+    var props: YamlProps = parse_node_props(src, p, false) || report;
+    var b: int = ypos_peek(src, [bor]p);
+    if (b == 35) {
+        ypos_skip_comment(src, p);
+        b = ypos_peek(src, [bor]p);
+    };
+    if (is_yaml_break(b)) {
+        if (b == 10 or b == 13) { var _nl: int = ypos_bump(src, p); };
+        var save: YamlPos = p;
+        skip_blank_and_comments(src, p);
+        var next_b: int = ypos_peek(src, [bor]p);
+        var next_ind: int = p.col - 1;
+        var valid_child: bol = next_b >= 0 and not is_doc_start(src, [bor]p) and not is_doc_end(src, [bor]p) and
+        (next_ind > map_indent or (next_ind == map_indent and is_block_seq_entry(src, [bor]p)));
+        if (not valid_child) {
+            p = save;
+            var empty_tok: YamlScalarTok = { text = "", quoted = false, span = key_span };
+            var nid: int = resolve_yaml_scalar([bor]empty_tok, props.tag, opts, [mut, bor]st.budget, doc) || report;
+            register_anchor(st, props.anchor, nid);
+            return nid;
+        };
+        if (.len(props.anchor) > 0) { st.active_anchors.push(props.anchor); };
+        var child: int = parse_block_node(src, p, map_indent, opts, st, doc, depth + 1) || report;
+        if (.len(props.anchor) > 0) {
+            var _pop: opt[str] = st.active_anchors.pop();
+            register_anchor(st, props.anchor, child);
+        };
+        return child;
+    };
+
+    if (.len(props.anchor) > 0) { st.active_anchors.push(props.anchor); };
+    var[mut] res: int = core::none_id();
+    if (b == 42) {
+        res = resolve_alias(src, p, opts, st, doc, depth + 1) || report;
+        ypos_skip_to_next_line(src, p);
+    } else if (b == 124 or b == 62) {
+        var btok: YamlScalarTok = parse_block_scalar(src, p, map_indent) || report;
+        res = resolve_yaml_scalar([bor]btok, props.tag, opts, [mut, bor]st.budget, doc) || report;
+    } else if (b == 91 or b == 123) {
+        res = parse_flow_node(src, p, opts, st, doc, depth + 1) || report;
+        ypos_skip_to_next_line(src, p);
+    } else if (b == 39) {
+        var tok: YamlScalarTok = parse_single_quoted(src, p) || report;
+        res = resolve_yaml_scalar([bor]tok, props.tag, opts, [mut, bor]st.budget, doc) || report;
+        ypos_skip_to_next_line(src, p);
+    } else if (b == 34) {
+        var tok: YamlScalarTok = parse_double_quoted(src, p) || report;
+        res = resolve_yaml_scalar([bor]tok, props.tag, opts, [mut, bor]st.budget, doc) || report;
+        ypos_skip_to_next_line(src, p);
+    } else {
+        var tok: YamlScalarTok = parse_plain_scalar(src, p, map_indent, false, false);
+        res = resolve_yaml_scalar([bor]tok, props.tag, opts, [mut, bor]st.budget, doc) || report;
+        ypos_skip_to_next_line(src, p);
+    };
+    if (.len(props.anchor) > 0) {
+        var _pop: opt[str] = st.active_anchors.pop();
+        register_anchor(st, props.anchor, res);
+    };
+    return res;
+};
+
+pro parse_block_node_at(
+    src[bor]: vec[u8],
+    p[mut, bor]: YamlPos,
+    parent_indent: int,
+    cur_indent: int,
+    opts[bor]: YamlOpts,
+    st[mut, bor]: YamlState,
+    doc[mut, bor]: core::Doc,
+    depth: int,
+): int / core::DataError = {
+    var sp0: core::Span = ypos_here(src, [bor]p);
+    core::check_depth([bor]opts.limits, sp0, "", depth) || report;
+    var b: int = ypos_peek(src, [bor]p);
+    if (b < 0 or is_doc_start(src, [bor]p) or is_doc_end(src, [bor]p)) {
+        core::charge_node([mut, bor]st.budget, sp0, "", 0) || report;
+        return core::push_null(doc, sp0, opts.limits.track_spans);
+    };
+
+    if (is_block_seq_entry(src, [bor]p)) {
+        var sid: int = parse_block_seq(src, p, cur_indent, opts, st, doc, depth) || report;
+        return sid;
+    };
+    if (line_has_block_mapping_colon(src, [bor]p)) {
+        var mid: int = parse_block_map(src, p, cur_indent, opts, st, doc, depth) || report;
+        return mid;
+    };
+
+    var props: YamlProps = parse_node_props(src, p, false) || report;
+    var nb: int = ypos_peek(src, [bor]p);
+    if (nb == 35) { ypos_skip_comment(src, p); nb = ypos_peek(src, [bor]p); };
+    if (props.has_props and is_yaml_break(nb)) {
+        if (nb == 10 or nb == 13) { var _nl: int = ypos_bump(src, p); };
+        skip_blank_and_comments(src, p);
+        if (.len(props.anchor) > 0) { st.active_anchors.push(props.anchor); };
+        var child: int = parse_block_node(src, p, parent_indent, opts, st, doc, depth) || report;
+        if (.len(props.anchor) > 0) {
+            var _pop: opt[str] = st.active_anchors.pop();
+            register_anchor(st, props.anchor, child);
+        };
+        return child;
+    };
+
+    if (.len(props.anchor) > 0) { st.active_anchors.push(props.anchor); };
+    var[mut] res: int = core::none_id();
+    if (nb == 42) {
+        res = resolve_alias(src, p, opts, st, doc, depth) || report;
+        ypos_skip_to_next_line(src, p);
+    } else if (nb == 124 or nb == 62) {
+        var btok: YamlScalarTok = parse_block_scalar(src, p, parent_indent) || report;
+        res = resolve_yaml_scalar([bor]btok, props.tag, opts, [mut, bor]st.budget, doc) || report;
+    } else if (nb == 91 or nb == 123) {
+        res = parse_flow_node(src, p, opts, st, doc, depth) || report;
+        ypos_skip_to_next_line(src, p);
+    } else if (nb == 39) {
+        var tok: YamlScalarTok = parse_single_quoted(src, p) || report;
+        res = resolve_yaml_scalar([bor]tok, props.tag, opts, [mut, bor]st.budget, doc) || report;
+        ypos_skip_to_next_line(src, p);
+    } else if (nb == 34) {
+        var tok: YamlScalarTok = parse_double_quoted(src, p) || report;
+        res = resolve_yaml_scalar([bor]tok, props.tag, opts, [mut, bor]st.budget, doc) || report;
+        ypos_skip_to_next_line(src, p);
+    } else {
+        var tok: YamlScalarTok = parse_plain_scalar(src, p, parent_indent, false, false);
+        res = resolve_yaml_scalar([bor]tok, props.tag, opts, [mut, bor]st.budget, doc) || report;
+        ypos_skip_to_next_line(src, p);
+    };
+    if (.len(props.anchor) > 0) {
+        var _pop: opt[str] = st.active_anchors.pop();
+        register_anchor(st, props.anchor, res);
+    };
+    return res;
+};
+
+pro parse_block_node(
+    src[bor]: vec[u8],
+    p[mut, bor]: YamlPos,
+    parent_indent: int,
+    opts[bor]: YamlOpts,
+    st[mut, bor]: YamlState,
+    doc[mut, bor]: core::Doc,
+    depth: int,
+): int / core::DataError = {
+    skip_blank_and_comments(src, p);
+    var cur_indent: int = p.col - 1;
+    var nid: int = parse_block_node_at(src, p, parent_indent, cur_indent, opts, st, doc, depth) || report;
+    return nid;
+};
+
+pro parse_one_document(src[bor]: vec[u8], p[mut, bor]: YamlPos, opts[bor]: YamlOpts): core::Doc / core::DataError = {
+    var[mut] st: YamlState = state_new(opts.limits, .len(src));
+    var[mut] doc: core::Doc = core::doc_new();
+    var root: int = parse_block_node(src, p, 0 - 1, opts, [mut, bor]st, [mut, bor]doc, 0) || report;
+    doc.root = root;
+    return doc;
+};
+
+pro[exp] parse_all_with(text: str, opts[bor]: YamlOpts): vec[core::Doc] / core::DataError = {
+    var src: vec[u8] = .str_bytes(text);
+    var n: int = .len(src);
+    if (n > opts.limits.max_bytes) {
+        report core::make_error(core::ErrorKind::LimitBytes, core::span_empty(), "", "YAML input exceeds max_bytes");
+    };
+    core::validate_utf8([bor]src) || report;
+    var[mut] start_pos: int = 0;
+    if (n >= 3 and core::u8_to_int(src[0]) == 239 and core::u8_to_int(src[1]) == 187 and core::u8_to_int(src[2]) == 191) {
+        if (not opts.allow_bom) {
+            report core::make_error(core::ErrorKind::Syntax, core::span_make(0, 3, 1, 1), "", "UTF-8 BOM not allowed");
+        };
+        start_pos = 3;
+    };
+
+    var[mut] p: YamlPos = { pos = start_pos, line = 1, col = 1 };
+    var[mut] docs: vec[core::Doc] = {};
+
+    while (true) {
+        var _dirs: bol = skip_directives([bor]src, [mut, bor]p) || report;
+        skip_blank_and_comments([bor]src, [mut, bor]p);
+        if (ypos_peek([bor]src, [bor]p) < 0) { break; };
+
+        if (is_doc_end([bor]src, [bor]p)) {
+            var _d1: int = ypos_bump([bor]src, [mut, bor]p);
+            var _d2: int = ypos_bump([bor]src, [mut, bor]p);
+            var _d3: int = ypos_bump([bor]src, [mut, bor]p);
+            ypos_skip_to_next_line([bor]src, [mut, bor]p);
+        } else {
+            var[mut] explicit_start: bol = false;
+            if (is_doc_start([bor]src, [bor]p)) {
+                explicit_start = true;
+                var _d1: int = ypos_bump([bor]src, [mut, bor]p);
+                var _d2: int = ypos_bump([bor]src, [mut, bor]p);
+                var _d3: int = ypos_bump([bor]src, [mut, bor]p);
+                ypos_skip_inline_ws([bor]src, [mut, bor]p);
+                if (ypos_peek([bor]src, [bor]p) == 35) { ypos_skip_comment([bor]src, [mut, bor]p); };
+                if (ypos_peek([bor]src, [bor]p) == 10 or ypos_peek([bor]src, [bor]p) == 13) {
+                    var _nl: int = ypos_bump([bor]src, [mut, bor]p);
+                };
+            };
+            var d: core::Doc = parse_one_document([bor]src, [mut, bor]p, opts) || report;
+            docs.push([mov]d);
+            skip_blank_and_comments([bor]src, [mut, bor]p);
+            if (is_doc_end([bor]src, [bor]p)) {
+                var _e1: int = ypos_bump([bor]src, [mut, bor]p);
+                var _e2: int = ypos_bump([bor]src, [mut, bor]p);
+                var _e3: int = ypos_bump([bor]src, [mut, bor]p);
+                ypos_skip_to_next_line([bor]src, [mut, bor]p);
+            };
+            var _es: bol = explicit_start;
+        };
+    };
+    return docs;
+};
+
+pro[exp] parse_with(text: str, opts[bor]: YamlOpts): core::Doc / core::DataError = {
+    var docs: vec[core::Doc] = parse_all_with(text, opts) || report;
+    if (.len(docs) == 0) {
+        var[mut] empty: core::Doc = core::doc_new();
+        empty.root = core::push_null([mut, bor]empty, core::span_empty(), opts.limits.track_spans);
+        return empty;
+    };
+    return docs[0];
+};

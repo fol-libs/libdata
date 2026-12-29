@@ -1,0 +1,631 @@
+// YAML 1.2.2 scalar parsers (plain, single/double quoted, literal/folded block) and Core Schema resolver.
+
+typ YamlScalarTok: rec = {
+    text: str,
+    quoted: bol,
+    span: core::Span,
+};
+
+// Parse single-quoted YAML scalar ('...' with '' escape and multiline folding).
+pro parse_single_quoted(src[bor]: vec[u8], p[mut, bor]: YamlPos): YamlScalarTok / core::DataError = {
+    var start: int = p.pos;
+    var sl: int = p.line;
+    var sc: int = p.col;
+    var _q: int = ypos_bump(src, p);
+    var[mut] out: vec[u8] = {};
+    while (true) {
+        var b: int = ypos_peek(src, [bor]p);
+        if (b < 0) {
+            report core::make_error(core::ErrorKind::UnexpectedEof, ypos_span([bor]p, start, sl, sc), "", "unterminated single-quoted YAML string");
+        };
+        if (b == 39) {
+            var _q1: int = ypos_bump(src, p);
+            if (ypos_peek(src, [bor]p) == 39) {
+                var _q2: int = ypos_bump(src, p);
+                out.push(core::to_u8(39));
+            } else {
+                return { text = .str_from_bytes([mov]out), quoted = true, span = ypos_span([bor]p, start, sl, sc) };
+            };
+        } else if (b == 10 or b == 13) {
+            while (.len(out) > 0 and is_yaml_space(core::u8_to_int(out[.len(out) - 1]))) {
+                var _pop: opt[u8] = out.pop();
+            };
+            var[mut] nl_count: int = 0;
+            while (true) {
+                var nb: int = ypos_peek(src, [bor]p);
+                if (nb == 10 or nb == 13) {
+                    var _nl: int = ypos_bump(src, p);
+                    nl_count = nl_count + 1;
+                    ypos_skip_inline_ws(src, p);
+                } else {
+                    break;
+                };
+            };
+            if (nl_count == 1) {
+                out.push(core::to_u8(32));
+            } else {
+                var[mut] k: int = 1;
+                while (k < nl_count) {
+                    out.push(core::to_u8(10));
+                    k = k + 1;
+                };
+            };
+        } else {
+            out.push(src[p.pos]);
+            var _c: int = ypos_bump(src, p);
+        };
+    };
+    return { text = "", quoted = true, span = core::span_empty() };
+};
+
+// Parse double-quoted YAML scalar with full YAML 1.2 escapes and UTF-16 surrogate pair joining.
+pro parse_double_quoted(src[bor]: vec[u8], p[mut, bor]: YamlPos): YamlScalarTok / core::DataError = {
+    var start: int = p.pos;
+    var sl: int = p.line;
+    var sc: int = p.col;
+    var _q: int = ypos_bump(src, p);
+    var n: int = .len(src);
+    var[mut] out: vec[u8] = {};
+    while (true) {
+        var b: int = ypos_peek(src, [bor]p);
+        if (b < 0) {
+            report core::make_error(core::ErrorKind::UnexpectedEof, ypos_span([bor]p, start, sl, sc), "", "unterminated double-quoted YAML string");
+        };
+        if (b == 34) {
+            var _endq: int = ypos_bump(src, p);
+            return { text = .str_from_bytes([mov]out), quoted = true, span = ypos_span([bor]p, start, sl, sc) };
+        };
+        if (b == 92) {
+            var esc_start: int = p.pos;
+            var esc_l: int = p.line;
+            var esc_c: int = p.col;
+            var _bs: int = ypos_bump(src, p);
+            var e: int = ypos_peek(src, [bor]p);
+            if (e < 0) {
+                report core::make_error(core::ErrorKind::UnexpectedEof, core::span_make(esc_start, p.pos, esc_l, esc_c), "", "unterminated YAML escape");
+            };
+            if (e == 10 or e == 13) {
+                var _nl: int = ypos_bump(src, p);
+                ypos_skip_inline_ws(src, p);
+            } else if (e == 48) { out.push(core::to_u8(0)); var _x: int = ypos_bump(src, p); }
+            else if (e == 97) { out.push(core::to_u8(7)); var _x: int = ypos_bump(src, p); }
+            else if (e == 98) { out.push(core::to_u8(8)); var _x: int = ypos_bump(src, p); }
+            else if (e == 116 or e == 9) { out.push(core::to_u8(9)); var _x: int = ypos_bump(src, p); }
+            else if (e == 110) { out.push(core::to_u8(10)); var _x: int = ypos_bump(src, p); }
+            else if (e == 118) { out.push(core::to_u8(11)); var _x: int = ypos_bump(src, p); }
+            else if (e == 102) { out.push(core::to_u8(12)); var _x: int = ypos_bump(src, p); }
+            else if (e == 114) { out.push(core::to_u8(13)); var _x: int = ypos_bump(src, p); }
+            else if (e == 101) { out.push(core::to_u8(27)); var _x: int = ypos_bump(src, p); }
+            else if (e == 32) { out.push(core::to_u8(32)); var _x: int = ypos_bump(src, p); }
+            else if (e == 34) { out.push(core::to_u8(34)); var _x: int = ypos_bump(src, p); }
+            else if (e == 47) { out.push(core::to_u8(47)); var _x: int = ypos_bump(src, p); }
+            else if (e == 92) { out.push(core::to_u8(92)); var _x: int = ypos_bump(src, p); }
+            else if (e == 78) { var _ok: bol = core::encode_utf8_cp([mut, bor]out, 133); var _x: int = ypos_bump(src, p); }
+            else if (e == 95) { var _ok: bol = core::encode_utf8_cp([mut, bor]out, 160); var _x: int = ypos_bump(src, p); }
+            else if (e == 76) { var _ok: bol = core::encode_utf8_cp([mut, bor]out, 8232); var _x: int = ypos_bump(src, p); }
+            else if (e == 80) { var _ok: bol = core::encode_utf8_cp([mut, bor]out, 8233); var _x: int = ypos_bump(src, p); }
+            else if (e == 120) {
+                var _x: int = ypos_bump(src, p);
+                var cp: int = core::parse_hex_range(src, p.pos, 2);
+                if (cp < 0) {
+                    report core::make_error(core::ErrorKind::InvalidEscape, core::span_make(esc_start, .min(p.pos + 2, n), esc_l, esc_c), "", "invalid \\xXX escape");
+                };
+                p.pos = p.pos + 2;
+                p.col = p.col + 2;
+                var _ok: bol = core::encode_utf8_cp([mut, bor]out, cp);
+            } else if (e == 117) {
+                var _u: int = ypos_bump(src, p);
+                var cp: int = core::parse_hex_range(src, p.pos, 4);
+                if (cp < 0) {
+                    report core::make_error(core::ErrorKind::InvalidUnicode, core::span_make(esc_start, .min(p.pos + 4, n), esc_l, esc_c), "", "invalid \\uXXXX escape");
+                };
+                p.pos = p.pos + 4;
+                p.col = p.col + 4;
+                if (core::is_high_surrogate(cp)) {
+                    if (p.pos + 6 > n or core::u8_to_int(src[p.pos]) != 92 or core::u8_to_int(src[p.pos + 1]) != 117) {
+                        report core::make_error(core::ErrorKind::InvalidUnicode, core::span_make(esc_start, p.pos, esc_l, esc_c), "", "unpaired high surrogate in YAML string");
+                    };
+                    var lo: int = core::parse_hex_range(src, p.pos + 2, 4);
+                    if (lo < 0 or not core::is_low_surrogate(lo)) {
+                        report core::make_error(core::ErrorKind::InvalidUnicode, core::span_make(esc_start, p.pos + 6, esc_l, esc_c), "", "invalid low surrogate in YAML string");
+                    };
+                    p.pos = p.pos + 6;
+                    p.col = p.col + 6;
+                    var _ok: bol = core::encode_utf8_cp([mut, bor]out, core::decode_surrogate_pair(cp, lo));
+                } else if (core::is_low_surrogate(cp)) {
+                    report core::make_error(core::ErrorKind::InvalidUnicode, core::span_make(esc_start, p.pos, esc_l, esc_c), "", "unpaired low surrogate in YAML string");
+                } else {
+                    var _ok: bol = core::encode_utf8_cp([mut, bor]out, cp);
+                };
+            } else if (e == 85) {
+                var _u: int = ypos_bump(src, p);
+                var cp: int = core::parse_hex_range(src, p.pos, 8);
+                if (cp < 0 or cp > 1114111 or core::is_surrogate(cp)) {
+                    report core::make_error(core::ErrorKind::InvalidUnicode, core::span_make(esc_start, .min(p.pos + 8, n), esc_l, esc_c), "", "invalid \\UXXXXXXXX escape");
+                };
+                p.pos = p.pos + 8;
+                p.col = p.col + 8;
+                var _ok: bol = core::encode_utf8_cp([mut, bor]out, cp);
+            } else {
+                report core::make_error(core::ErrorKind::InvalidEscape, core::span_make(esc_start, p.pos + 1, esc_l, esc_c), "", "invalid escape in YAML double-quoted string");
+            };
+        } else if (b == 10 or b == 13) {
+            while (.len(out) > 0 and is_yaml_space(core::u8_to_int(out[.len(out) - 1]))) {
+                var _pop: opt[u8] = out.pop();
+            };
+            var[mut] nl_count: int = 0;
+            while (true) {
+                var nb: int = ypos_peek(src, [bor]p);
+                if (nb == 10 or nb == 13) {
+                    var _nl: int = ypos_bump(src, p);
+                    nl_count = nl_count + 1;
+                    ypos_skip_inline_ws(src, p);
+                } else {
+                    break;
+                };
+            };
+            if (nl_count == 1) {
+                out.push(core::to_u8(32));
+            } else {
+                var[mut] k: int = 1;
+                while (k < nl_count) {
+                    out.push(core::to_u8(10));
+                    k = k + 1;
+                };
+            };
+        } else {
+            out.push(src[p.pos]);
+            var _c: int = ypos_bump(src, p);
+        };
+    };
+    return { text = "", quoted = true, span = core::span_empty() };
+};
+
+// Parse literal (|) or folded (>) block scalar with chomping (-/clip/+) and explicit indent (1..9).
+pro parse_block_scalar(src[bor]: vec[u8], p[mut, bor]: YamlPos, parent_indent: int): YamlScalarTok / core::DataError = {
+    var start: int = p.pos;
+    var sl: int = p.line;
+    var sc: int = p.col;
+    var style: int = ypos_bump(src, p);
+    var is_folded: bol = style == 62;
+
+    // Header indicators: optional chomp (- / +) and optional indent digit (1..9) in any order.
+    var[mut] chomp: int = 0;
+    var[mut] explicit_ind: int = 0;
+    var[mut] seen_chomp: bol = false;
+    var[mut] seen_ind: bol = false;
+    while (true) {
+        var b: int = ypos_peek(src, [bor]p);
+        if (b == 45 and not seen_chomp) {
+            chomp = 0 - 1;
+            seen_chomp = true;
+            var _c: int = ypos_bump(src, p);
+        } else if (b == 43 and not seen_chomp) {
+            chomp = 1;
+            seen_chomp = true;
+            var _c: int = ypos_bump(src, p);
+        } else if (b >= 49 and b <= 57 and not seen_ind) {
+            explicit_ind = b - 48;
+            seen_ind = true;
+            var _c: int = ypos_bump(src, p);
+        } else if (b == 48) {
+            report core::make_error(core::ErrorKind::Syntax, ypos_here(src, [bor]p), "", "block scalar indentation indicator cannot be 0");
+        } else {
+            break;
+        };
+    };
+    ypos_skip_inline_ws(src, p);
+    var hb: int = ypos_peek(src, [bor]p);
+    if (hb == 35) {
+        ypos_skip_comment(src, p);
+    } else if (not is_yaml_break(hb)) {
+        report core::make_error(core::ErrorKind::Syntax, ypos_here(src, [bor]p), "", "unexpected character in block scalar header");
+    };
+    if (ypos_peek(src, [bor]p) == 10 or ypos_peek(src, [bor]p) == 13) {
+        var _nl: int = ypos_bump(src, p);
+    };
+
+    var[mut] base_ind: int = parent_indent;
+    if (base_ind < 0) { base_ind = 0; };
+    var[mut] content_ind: int = 0 - 1;
+    if (explicit_ind > 0) {
+        content_ind = base_ind + explicit_ind;
+    };
+
+    // Collect raw content lines and trailing blank lines.
+    var[mut] lines: vec[str] = {};
+    var[mut] is_empty_line: vec[bol] = {};
+    var[mut] trailing_blanks: int = 0;
+
+    while (ypos_peek(src, [bor]p) >= 0) {
+        var line_save: YamlPos = p;
+        var[mut] sp_count: int = 0;
+        while (ypos_peek(src, [bor]p) == 32) {
+            var _s: int = ypos_bump(src, p);
+            sp_count = sp_count + 1;
+        };
+        var nb: int = ypos_peek(src, [bor]p);
+        if (is_yaml_break(nb)) {
+            if (nb == 10 or nb == 13) {
+                var _nl: int = ypos_bump(src, p);
+            };
+            if (content_ind >= 0 and sp_count > content_ind) {
+                var[mut] extra_sp: vec[u8] = {};
+                var[mut] ei: int = content_ind;
+                while (ei < sp_count) { extra_sp.push(core::to_u8(32)); ei = ei + 1; };
+                lines.push(.str_from_bytes([mov]extra_sp));
+                is_empty_line.push(true);
+                trailing_blanks = 0;
+            } else {
+                trailing_blanks = trailing_blanks + 1;
+            };
+        } else {
+            if (sp_count == 0 and (is_doc_start(src, [bor]p) or is_doc_end(src, [bor]p))) {
+                p = line_save;
+                break;
+            };
+            if (content_ind < 0) {
+                if (sp_count <= parent_indent) {
+                    p = line_save;
+                    break;
+                };
+                content_ind = sp_count;
+            } else if (sp_count < content_ind) {
+                p = line_save;
+                break;
+            };
+            // Flush any blank lines encountered before this content line.
+            while (trailing_blanks > 0) {
+                lines.push("");
+                is_empty_line.push(true);
+                trailing_blanks = trailing_blanks - 1;
+            };
+            var[mut] line_buf: vec[u8] = {};
+            var[mut] ex: int = content_ind;
+            while (ex < sp_count) {
+                line_buf.push(core::to_u8(32));
+                ex = ex + 1;
+            };
+            while (not is_yaml_break(ypos_peek(src, [bor]p))) {
+                line_buf.push(src[p.pos]);
+                var _ch: int = ypos_bump(src, p);
+            };
+            if (ypos_peek(src, [bor]p) == 10 or ypos_peek(src, [bor]p) == 13) {
+                var _nl: int = ypos_bump(src, p);
+            };
+            lines.push(.str_from_bytes([mov]line_buf));
+            is_empty_line.push(false);
+        };
+    };
+
+    var[mut] out: vec[u8] = {};
+    var ln: int = .len(lines);
+    if (ln == 0) {
+        if (chomp == 1) {
+            var[mut] ti: int = 0;
+            while (ti < trailing_blanks) {
+                out.push(core::to_u8(10));
+                ti = ti + 1;
+            };
+        };
+        return { text = .str_from_bytes([mov]out), quoted = true, span = ypos_span([bor]p, start, sl, sc) };
+    };
+
+    if (not is_folded) {
+        var[mut] i: int = 0;
+        while (i < ln) {
+            if (i > 0) { out.push(core::to_u8(10)); };
+            core::bytes_push_str([mut, bor]out, lines[i]);
+            i = i + 1;
+        };
+    } else {
+        // Folded (>): fold normal adjacent lines with space; preserve blank and more-indented lines.
+        var[mut] i: int = 0;
+        var[mut] prev_was_empty: bol = false;
+        var[mut] prev_was_more: bol = false;
+        while (i < ln) {
+            var cur: str = lines[i];
+            var cur_empty: bol = is_empty_line[i];
+            var cur_more: bol = not cur_empty and .len(cur) > 0 and is_yaml_space(std::strn::byte_at(cur, 0));
+            if (i > 0) {
+                if (cur_empty) {
+                    if (prev_was_empty or prev_was_more) {
+                        out.push(core::to_u8(10));
+                    };
+                } else if (prev_was_empty) {
+                    out.push(core::to_u8(10));
+                } else if (prev_was_more or cur_more) {
+                    out.push(core::to_u8(10));
+                } else {
+                    out.push(core::to_u8(32));
+                };
+            };
+            core::bytes_push_str([mut, bor]out, cur);
+            prev_was_empty = cur_empty;
+            prev_was_more = cur_more;
+            i = i + 1;
+        };
+    };
+
+    // Apply chomping (- strip, 0 clip, + keep).
+    if (chomp == 0) {
+        out.push(core::to_u8(10));
+    } else if (chomp == 1) {
+        out.push(core::to_u8(10));
+        var[mut] ti: int = 0;
+        while (ti < trailing_blanks) {
+            out.push(core::to_u8(10));
+            ti = ti + 1;
+        };
+    };
+    return { text = .str_from_bytes([mov]out), quoted = true, span = ypos_span([bor]p, start, sl, sc) };
+};
+
+// Parse an unquoted plain scalar in either block or flow context.
+pro parse_plain_scalar(
+    src[bor]: vec[u8],
+    p[mut, bor]: YamlPos,
+    min_indent: int,
+    in_flow: bol,
+    stop_at_colon: bol,
+): YamlScalarTok = {
+    var start: int = p.pos;
+    var sl: int = p.line;
+    var sc: int = p.col;
+    var[mut] out: vec[u8] = {};
+    var[mut] last_non_ws_len: int = 0;
+    var[mut] end_pos: int = p.pos;
+
+    while (true) {
+        var b: int = ypos_peek(src, [bor]p);
+        if (b < 0) { break; };
+        if (is_yaml_break(b)) {
+            if (stop_at_colon) { break; };
+            var save: YamlPos = p;
+            var[mut] nl_count: int = 0;
+            while (true) {
+                var nb: int = ypos_peek(src, [bor]p);
+                if (nb == 10 or nb == 13) {
+                    var _nl: int = ypos_bump(src, p);
+                    nl_count = nl_count + 1;
+                    ypos_skip_spaces(src, p);
+                } else {
+                    break;
+                };
+            };
+            var next_b: int = ypos_peek(src, [bor]p);
+            var next_ind: int = p.col - 1;
+            var can_cont: bol = next_b >= 0 and next_b != 35 and not is_doc_start(src, [bor]p) and not is_doc_end(src, [bor]p);
+            if (not in_flow) {
+                can_cont = can_cont and next_ind > min_indent and not is_block_seq_entry(src, [bor]p) and not line_has_block_mapping_colon(src, [bor]p);
+            } else {
+                can_cont = can_cont and not is_flow_indicator(next_b);
+            };
+            if (not can_cont) {
+                p = save;
+                break;
+            };
+            while (.len(out) > last_non_ws_len) {
+                var _pop: opt[u8] = out.pop();
+            };
+            if (nl_count == 1) {
+                out.push(core::to_u8(32));
+            } else {
+                var[mut] k: int = 1;
+                while (k < nl_count) {
+                    out.push(core::to_u8(10));
+                    k = k + 1;
+                };
+            };
+        } else if (in_flow and is_flow_indicator(b)) {
+            break;
+        } else if (b == 35 and .len(out) > 0 and is_yaml_space(core::u8_to_int(out[.len(out) - 1]))) {
+            break;
+        } else if (b == 58) {
+            var nxt: int = ypos_peek_at(src, [bor]p, 1);
+            if (is_yaml_ws_or_break(nxt) or (in_flow and is_flow_indicator(nxt))) {
+                break;
+            };
+            out.push(src[p.pos]);
+            var _c: int = ypos_bump(src, p);
+            last_non_ws_len = .len(out);
+            end_pos = p.pos;
+        } else {
+            out.push(src[p.pos]);
+            var _c: int = ypos_bump(src, p);
+            if (not is_yaml_space(b)) {
+                last_non_ws_len = .len(out);
+                end_pos = p.pos;
+            };
+        };
+    };
+
+    while (.len(out) > last_non_ws_len) {
+        var _pop: opt[u8] = out.pop();
+    };
+    return { text = .str_from_bytes([mov]out), quoted = false, span = core::span_make(start, end_pos, sl, sc) };
+};
+
+fun normalize_yaml_tag(tag: str): str = {
+    if (tag == "!!str" or tag == "!<tag:yaml.org,2002:str>") { return "str"; };
+    if (tag == "!!null" or tag == "!<tag:yaml.org,2002:null>") { return "null"; };
+    if (tag == "!!bool" or tag == "!<tag:yaml.org,2002:bool>") { return "bool"; };
+    if (tag == "!!int" or tag == "!<tag:yaml.org,2002:int>") { return "int"; };
+    if (tag == "!!float" or tag == "!<tag:yaml.org,2002:float>") { return "float"; };
+    if (tag == "!!seq" or tag == "!<tag:yaml.org,2002:seq>") { return "seq"; };
+    if (tag == "!!map" or tag == "!<tag:yaml.org,2002:map>") { return "map"; };
+    return "";
+};
+
+fun parse_yaml_core_int(s: str): opt[int] = {
+    var n: int = .len(s);
+    if (n == 0) { return nil; };
+    if (n >= 3 and std::strn::starts_with(s, "0x")) {
+        return core::parse_i64_radix(std::strn::sub(s, 2, n - 2), 16, false);
+    };
+    if (n >= 3 and std::strn::starts_with(s, "0o")) {
+        return core::parse_i64_radix(std::strn::sub(s, 2, n - 2), 8, false);
+    };
+    return core::parse_i64_radix(s, 10, true);
+};
+
+fun parse_yaml_core_float(s: str): opt[flt] = {
+    if (s == ".inf" or s == "+.inf" or s == ".Inf" or s == "+.Inf" or s == ".INF" or s == "+.INF") {
+        return core::pos_inf();
+    };
+    if (s == "-.inf" or s == "-.Inf" or s == "-.INF") {
+        return core::neg_inf();
+    };
+    if (s == ".nan" or s == ".NaN" or s == ".NAN") {
+        return core::canonical_nan();
+    };
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    if (n == 0) { return nil; };
+    var[mut] i: int = 0;
+    var b0: int = core::u8_to_int(b[0]);
+    if (b0 == 43 or b0 == 45) { i = 1; };
+    if (i >= n) { return nil; };
+    var[mut] int_d: int = 0;
+    while (i < n and core::u8_to_int(b[i]) >= 48 and core::u8_to_int(b[i]) <= 57) {
+        int_d = int_d + 1;
+        i = i + 1;
+    };
+    var[mut] has_dot: bol = false;
+    var[mut] frac_d: int = 0;
+    if (i < n and core::u8_to_int(b[i]) == 46) {
+        has_dot = true;
+        i = i + 1;
+        while (i < n and core::u8_to_int(b[i]) >= 48 and core::u8_to_int(b[i]) <= 57) {
+            frac_d = frac_d + 1;
+            i = i + 1;
+        };
+    };
+    if (int_d == 0 and frac_d == 0) { return nil; };
+    var[mut] has_exp: bol = false;
+    if (i < n and (core::u8_to_int(b[i]) == 101 or core::u8_to_int(b[i]) == 69)) {
+        has_exp = true;
+        i = i + 1;
+        if (i < n and (core::u8_to_int(b[i]) == 43 or core::u8_to_int(b[i]) == 45)) { i = i + 1; };
+        var exp_start: int = i;
+        while (i < n and core::u8_to_int(b[i]) >= 48 and core::u8_to_int(b[i]) <= 57) {
+            i = i + 1;
+        };
+        if (i == exp_start) { return nil; };
+    };
+    if (i != n or (not has_dot and not has_exp)) { return nil; };
+    var[mut] norm: str = s;
+    if (b0 == 43) { norm = std::strn::sub(s, 1, n - 1); };
+    if (std::strn::starts_with(norm, ".")) { norm = "0" + norm; }
+    else if (std::strn::starts_with(norm, "-.")) { norm = "-0." + std::strn::sub(norm, 2, .len(norm) - 2); };
+    var f: flt = .parse_flt(norm, core::canonical_nan());
+    if (.is_nan(f)) { return nil; };
+    return f;
+};
+
+// Resolve scalar into core::Doc node using YAML 1.2.2 Core Schema §10.3 and optional explicit tag.
+pro resolve_yaml_scalar(
+    tok[bor]: YamlScalarTok,
+    tag: str,
+    opts[bor]: YamlOpts,
+    budget[mut, bor]: core::Budget,
+    doc[mut, bor]: core::Doc,
+): int / core::DataError = {
+    var track: bol = opts.limits.track_spans;
+    var ntag: str = normalize_yaml_tag(tag);
+    var s: str = tok.text;
+
+    if (ntag == "str") {
+        core::charge_node(budget, tok.span, "", .len(s)) || report;
+        return core::push_str(doc, s, tok.span, track);
+    };
+    if (ntag == "null") {
+        if (s == "" or s == "null" or s == "Null" or s == "NULL" or s == "~") {
+            core::charge_node(budget, tok.span, "", 0) || report;
+            return core::push_null(doc, tok.span, track);
+        };
+        report core::make_error(core::ErrorKind::TypeMismatch, tok.span, "", "invalid !!null scalar: " + s);
+    };
+    if (ntag == "bool") {
+        if (s == "true" or s == "True" or s == "TRUE") {
+            core::charge_node(budget, tok.span, "", 0) || report;
+            return core::push_bool(doc, true, tok.span, track);
+        };
+        if (s == "false" or s == "False" or s == "FALSE") {
+            core::charge_node(budget, tok.span, "", 0) || report;
+            return core::push_bool(doc, false, tok.span, track);
+        };
+        report core::make_error(core::ErrorKind::TypeMismatch, tok.span, "", "invalid !!bool scalar: " + s);
+    };
+    if (ntag == "int") {
+        when(parse_yaml_core_int(s)) {
+            on(iv) {
+                core::charge_node(budget, tok.span, "", 0) || report;
+                return core::push_int(doc, iv, tok.span, track);
+            }
+            * { report core::make_error(core::ErrorKind::InvalidNumber, tok.span, "", "invalid !!int scalar: " + s); }
+        };
+    };
+    if (ntag == "float") {
+        when(parse_yaml_core_float(s)) {
+            on(fv) {
+                core::charge_node(budget, tok.span, "", 0) || report;
+                return core::push_flt(doc, fv, tok.span, track);
+            }
+            * {
+                when(parse_yaml_core_int(s)) {
+                    on(iv) {
+                        core::charge_node(budget, tok.span, "", 0) || report;
+                        return core::push_flt(doc, .int_to_flt(iv), tok.span, track);
+                    }
+                    * { report core::make_error(core::ErrorKind::InvalidNumber, tok.span, "", "invalid !!float scalar: " + s); }
+                };
+            }
+        };
+    };
+
+    // Quoted scalars without explicit type tag always remain KIND_STR.
+    if (tok.quoted) {
+        core::charge_node(budget, tok.span, "", .len(s)) || report;
+        return core::push_str(doc, s, tok.span, track);
+    };
+
+    // YAML 1.2.2 Core Schema §10.3 implicit resolution.
+    if (s == "" or s == "null" or s == "Null" or s == "NULL" or s == "~") {
+        core::charge_node(budget, tok.span, "", 0) || report;
+        return core::push_null(doc, tok.span, track);
+    };
+    if (s == "true" or s == "True" or s == "TRUE") {
+        core::charge_node(budget, tok.span, "", 0) || report;
+        return core::push_bool(doc, true, tok.span, track);
+    };
+    if (s == "false" or s == "False" or s == "FALSE") {
+        core::charge_node(budget, tok.span, "", 0) || report;
+        return core::push_bool(doc, false, tok.span, track);
+    };
+    when(parse_yaml_core_int(s)) {
+        on(iv) {
+            core::charge_node(budget, tok.span, "", 0) || report;
+            return core::push_int(doc, iv, tok.span, track);
+        }
+        * {}
+    };
+    when(parse_yaml_core_float(s)) {
+        on(fv) {
+            core::charge_node(budget, tok.span, "", 0) || report;
+            return core::push_flt(doc, fv, tok.span, track);
+        }
+        * {}
+    };
+    if (opts.parse_datetimes and .len(s) >= 8) {
+        var dt_res: core::DateTime = core::datetime_parse(s) || on(_e) {
+            core::charge_node(budget, tok.span, "", .len(s)) || report;
+            return core::push_str(doc, s, tok.span, track);
+        };
+        core::charge_node(budget, tok.span, "", 0) || report;
+        return core::push_datetime(doc, dt_res, tok.span, track);
+    };
+
+    core::charge_node(budget, tok.span, "", .len(s)) || report;
+    return core::push_str(doc, s, tok.span, track);
+};

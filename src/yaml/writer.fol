@@ -1,0 +1,289 @@
+// YAML 1.2 block and flow emitter with safe quoting of reserved scalars and multi-doc support.
+
+fun is_yaml11_word(s: str): bol = {
+    return s == "yes" or s == "Yes" or s == "YES" or
+    s == "no" or s == "No" or s == "NO" or
+    s == "on" or s == "On" or s == "ON" or
+    s == "off" or s == "Off" or s == "OFF" or
+    s == "y" or s == "Y" or s == "n" or s == "N";
+};
+
+fun is_yaml12_reserved(s: str): bol = {
+    if (s == "" or s == "null" or s == "Null" or s == "NULL" or s == "~") { return true; };
+    if (s == "true" or s == "True" or s == "TRUE" or s == "false" or s == "False" or s == "FALSE") { return true; };
+    if (s == ".inf" or s == "+.inf" or s == "-.inf" or s == ".Inf" or s == "+.Inf" or s == "-.Inf" or s == ".INF" or s == "+.INF" or s == "-.INF") { return true; };
+    if (s == ".nan" or s == ".NaN" or s == ".NAN") { return true; };
+    when(parse_yaml_core_int(s)) { on(_i) { return true; } * {} };
+    when(parse_yaml_core_float(s)) { on(_f) { return true; } * {} };
+    return false;
+};
+
+fun yaml_needs_quoting(s: str, quote_v11: bol): bol = {
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    if (n == 0) { return true; };
+    if (is_yaml12_reserved(s)) { return true; };
+    if (quote_v11 and is_yaml11_word(s)) { return true; };
+    var first: int = core::u8_to_int(b[0]);
+    var last: int = core::u8_to_int(b[n - 1]);
+    if (first == 32 or first == 9 or last == 32 or last == 9) { return true; };
+    if (first == 45 or first == 63 or first == 58 or first == 44 or first == 91 or first == 93 or first == 123 or first == 125 or first == 35 or first == 38 or first == 42 or first == 33 or first == 124 or first == 62 or first == 39 or first == 34 or first == 37 or first == 64 or first == 96) {
+        return true;
+    };
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c < 32 or c == 127) { return true; };
+        if (c == 58 and (i + 1 == n or core::u8_to_int(b[i + 1]) == 32 or core::u8_to_int(b[i + 1]) == 9)) {
+            return true;
+        };
+        if (c == 35 and i > 0 and (core::u8_to_int(b[i - 1]) == 32 or core::u8_to_int(b[i - 1]) == 9)) {
+            return true;
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+pro write_yaml_double_quoted(s: str, out[mut, bor]: vec[u8]): non = {
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    out.push(core::to_u8(34));
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 34) { out.push(92); out.push(34); }
+        else if (c == 92) { out.push(92); out.push(92); }
+        else if (c == 0) { out.push(92); out.push(48); }
+        else if (c == 8) { out.push(92); out.push(98); }
+        else if (c == 9) { out.push(92); out.push(116); }
+        else if (c == 10) { out.push(92); out.push(110); }
+        else if (c == 12) { out.push(92); out.push(102); }
+        else if (c == 13) { out.push(92); out.push(114); }
+        else if (c < 32 or c == 127) {
+            core::bytes_push_str(out, "\\u" + core::fmt_hex4_upper(c));
+        } else {
+            out.push(b[i]);
+        };
+        i = i + 1;
+    };
+    out.push(core::to_u8(34));
+    return;
+};
+
+fun can_emit_yaml_block(s: str): bol = {
+    if (std::strn::find(s, "\n") < 0) { return false; };
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    var[mut] has_visible: bol = false;
+    var[mut] i: int = 0;
+    while (i < n) {
+        var c: int = core::u8_to_int(b[i]);
+        if ((c < 32 and c != 10 and c != 9) or c == 127) { return false; };
+        if (c > 32) { has_visible = true; };
+        i = i + 1;
+    };
+    return has_visible;
+};
+
+pro write_yaml_indent(out[mut, bor]: vec[u8], spaces: int): non = {
+    var[mut] i: int = 0;
+    while (i < spaces) {
+        out.push(core::to_u8(32));
+        i = i + 1;
+    };
+    return;
+};
+
+pro write_yaml_block_str(s: str, step: int, indent_cols: int, out[mut, bor]: vec[u8]): non = {
+    var n: int = .len(s);
+    var ends_nl: bol = n > 0 and std::strn::byte_at(s, n - 1) == 10;
+    var ends_2nl: bol = n >= 2 and ends_nl and std::strn::byte_at(s, n - 2) == 10;
+    var[mut] hdr: str = "|";
+    if (n > 0 and std::strn::byte_at(s, 0) == 32 and step >= 1 and step <= 9) {
+        hdr = hdr + std::fmt::int_to_str(step);
+    };
+    if (not ends_nl) {
+        hdr = hdr + "-\n";
+    } else if (ends_2nl) {
+        hdr = hdr + "+\n";
+    } else {
+        hdr = hdr + "\n";
+    };
+    core::bytes_push_str(out, hdr);
+    var[mut] body: str = s;
+    if (ends_nl) { body = std::strn::sub(s, 0, n - 1); };
+    var b: vec[u8] = .str_bytes(body);
+    var bn: int = .len(b);
+    var[mut] i: int = 0;
+    write_yaml_indent(out, indent_cols);
+    while (i < bn) {
+        var c: int = core::u8_to_int(b[i]);
+        if (c == 10) {
+            out.push(core::to_u8(10));
+            if (i + 1 < bn and core::u8_to_int(b[i + 1]) != 10) {
+                write_yaml_indent(out, indent_cols);
+            };
+        } else {
+            out.push(b[i]);
+        };
+        i = i + 1;
+    };
+    return;
+};
+
+pro write_yaml_node(
+    doc[bor]: core::Doc,
+    id: int,
+    depth: int,
+    indent_cols: int,
+    opts[bor]: YamlFmtOpts,
+    out[mut, bor]: vec[u8],
+): non / core::DataError = {
+    var sp: core::Span = core::span_of(doc, id);
+    core::check_depth([bor]opts.limits, sp, "", depth) || report;
+    if (id < 0 or id >= .len(doc.nodes)) {
+        report core::make_error(core::ErrorKind::IndexOutOfBounds, core::span_empty(), "", "invalid node id for YAML output");
+    };
+    var step: int = .max(1, opts.indent);
+    var k: int = doc.nodes[id].kind;
+
+    when(k) {
+        case(core::KIND_NULL) {
+            core::bytes_push_str(out, "null");
+        }
+        case(core::KIND_BOOL) {
+            if (doc.nodes[id].bol_val) { core::bytes_push_str(out, "true"); }
+            else { core::bytes_push_str(out, "false"); };
+        }
+        case(core::KIND_INT) {
+            core::bytes_push_str(out, std::fmt::int_to_str(doc.nodes[id].int_val));
+        }
+        case(core::KIND_FLT) {
+            var f: flt = doc.nodes[id].flt_val;
+            if (.is_nan(f)) {
+                core::bytes_push_str(out, ".nan");
+            } else if (.is_inf(f)) {
+                if (f < 0.0) { core::bytes_push_str(out, "-.inf"); }
+                else { core::bytes_push_str(out, ".inf"); };
+            } else {
+                core::bytes_push_str(out, core::fmt_float_text(f));
+            };
+        }
+        case(core::KIND_STR) {
+            var[mut] s: str = "";
+            if (doc.nodes[id].is_raw_bytes) {
+                if (not core::is_valid_utf8([bor]doc.nodes[id].raw_bytes)) {
+                    report core::make_error(core::ErrorKind::InvalidUtf8, sp, "", "YAML strings must be valid UTF-8");
+                };
+                s = .str_from_bytes(doc.nodes[id].raw_bytes);
+            } else {
+                s = doc.nodes[id].str_val;
+            };
+            if (opts.prefer_block_scalars and can_emit_yaml_block(s)) {
+                write_yaml_block_str(s, step, indent_cols + step, out);
+            } else if (yaml_needs_quoting(s, opts.quote_yaml11_booleans)) {
+                write_yaml_double_quoted(s, out);
+            } else {
+                core::bytes_push_str(out, s);
+            };
+        }
+        case(core::KIND_DATETIME) {
+            core::bytes_push_str(out, core::datetime_format([bor]doc.nodes[id].dt_val));
+        }
+        case(core::KIND_ARRAY) {
+            var n: int = .len(doc.nodes[id].items);
+            if (n == 0) {
+                core::bytes_push_str(out, "[]");
+            } else {
+                var[mut] i: int = 0;
+                while (i < n) {
+                    if (i > 0) {
+                        out.push(core::to_u8(10));
+                        write_yaml_indent(out, indent_cols);
+                    };
+                    var cid: int = doc.nodes[id].items[i];
+                    var ck: int = doc.nodes[cid].kind;
+                    var is_nonempty_block: bol = (ck == core::KIND_ARRAY and .len(doc.nodes[cid].items) > 0) or
+                    (ck == core::KIND_OBJECT and .len(doc.nodes[cid].pairs) > 0);
+                    if (is_nonempty_block) {
+                        core::bytes_push_str(out, "-\n");
+                        write_yaml_indent(out, indent_cols + step);
+                        write_yaml_node(doc, cid, depth + 1, indent_cols + step, opts, out) || report;
+                    } else {
+                        core::bytes_push_str(out, "- ");
+                        write_yaml_node(doc, cid, depth + 1, indent_cols, opts, out) || report;
+                    };
+                    i = i + 1;
+                };
+            };
+        }
+        case(core::KIND_OBJECT) {
+            var[mut] pairs: vec[core::Pair] = doc.nodes[id].pairs;
+            if (opts.sort_keys) { core::sort_pairs_utf8([mut, bor]pairs); };
+            var n: int = .len(pairs);
+            if (n == 0) {
+                core::bytes_push_str(out, "{}");
+            } else {
+                var[mut] i: int = 0;
+                while (i < n) {
+                    if (i > 0) {
+                        out.push(core::to_u8(10));
+                        write_yaml_indent(out, indent_cols);
+                    };
+                    var key: str = pairs[i].key;
+                    if (yaml_needs_quoting(key, opts.quote_yaml11_booleans)) {
+                        write_yaml_double_quoted(key, out);
+                    } else {
+                        core::bytes_push_str(out, key);
+                    };
+                    var vid: int = pairs[i].val;
+                    var vk: int = doc.nodes[vid].kind;
+                    var is_nonempty_block: bol = (vk == core::KIND_ARRAY and .len(doc.nodes[vid].items) > 0) or
+                    (vk == core::KIND_OBJECT and .len(doc.nodes[vid].pairs) > 0);
+                    if (is_nonempty_block) {
+                        core::bytes_push_str(out, ":\n");
+                        write_yaml_indent(out, indent_cols + step);
+                        write_yaml_node(doc, vid, depth + 1, indent_cols + step, opts, out) || report;
+                    } else {
+                        core::bytes_push_str(out, ": ");
+                        write_yaml_node(doc, vid, depth + 1, indent_cols, opts, out) || report;
+                    };
+                    i = i + 1;
+                };
+            };
+        }
+        * {
+            report core::make_error(core::ErrorKind::UnsupportedInFormat, sp, "", "unknown node kind");
+        }
+    };
+    core::check_encoded([bor]opts.limits, sp, "", .len(out)) || report;
+    return;
+};
+
+pro[exp] format_with(doc[bor]: core::Doc, id: int, opts[bor]: YamlFmtOpts): str / core::DataError = {
+    var[mut] out: vec[u8] = {};
+    if (opts.explicit_doc_start) {
+        core::bytes_push_str([mut, bor]out, "---\n");
+    };
+    write_yaml_node(doc, id, 0, 0, opts, [mut, bor]out) || report;
+    out.push(core::to_u8(10));
+    core::check_encoded([bor]opts.limits, core::span_empty(), "", .len(out)) || report;
+    return .str_from_bytes([mov]out);
+};
+
+pro[exp] format_all(docs[bor]: vec[core::Doc], opts[bor]: YamlFmtOpts): str / core::DataError = {
+    var[mut] out: vec[u8] = {};
+    var n: int = .len(docs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (i > 0 or opts.explicit_doc_start) {
+            core::bytes_push_str([mut, bor]out, "---\n");
+        };
+        write_yaml_node([bor]docs[i], docs[i].root, 0, 0, opts, [mut, bor]out) || report;
+        out.push(core::to_u8(10));
+        core::check_encoded([bor]opts.limits, core::span_empty(), "", .len(out)) || report;
+        i = i + 1;
+    };
+    return .str_from_bytes([mov]out);
+};

@@ -1,0 +1,257 @@
+// Conformance and security tests for libdata::yaml (YAML 1.2.2 Core Schema).
+
+pro expect_yaml(label: str, ok: bol): int = {
+    if (ok) {
+        std::io::echo_str("ok   " + label);
+        return 0;
+    };
+    std::io::echo_str("FAIL " + label);
+    return 1;
+};
+
+pro test_yaml_core_schema_and_collections(): int = {
+    var[mut] bad: int = 0;
+
+    var src: str =
+    "%YAML 1.2\n" +
+    "---\n" +
+    "n1: null\n" +
+    "n2: ~\n" +
+    "n3:\n" +
+    "b_true: True\n" +
+    "b_false: FALSE\n" +
+    "v11_yes: yes\n" +
+    "v11_no: no\n" +
+    "v11_on: on\n" +
+    "v11_off: off\n" +
+    "i_dec: -42\n" +
+    "i_lead0: 010\n" +
+    "i_oct: 0o755\n" +
+    "i_hex: 0xDEAD\n" +
+    "f_std: 3.14\n" +
+    "f_inf: .inf\n" +
+    "f_ninf: -.Inf\n" +
+    "f_nan: .NaN\n" +
+    "tagged_str: !!str 123\n" +
+    "tagged_int: !!int '456'\n" +
+    "sq: 'it''s ok'\n" +
+    "dq: \"hi\\n\\t\\uD83D\\uDE00\\x41\"\n" +
+    "flow_arr: [1, 2, 3,]\n" +
+    "flow_map: { a: 1, b: true, }\n" +
+    "empty_arr: []\n" +
+    "empty_map: {}\n" +
+    "seq_same_indent:\n" +
+    "- alpha\n" +
+    "- beta\n" +
+    "nested:\n" +
+    "  - name: first\n" +
+    "    val: 1\n" +
+    "  - name: second\n" +
+    "    val: 2\n" +
+    "? explicit_k\n" +
+    ": explicit_v\n";
+
+    var doc: libdata::core::Doc = libdata::yaml::parse(src) || on(_e) { return bad + 1; };
+
+    var kn1: int = libdata::core::get_key([bor]doc, doc.root, "n1");
+    var kn2: int = libdata::core::get_key([bor]doc, doc.root, "n2");
+    var kn3: int = libdata::core::get_key([bor]doc, doc.root, "n3");
+    bad = bad + expect_yaml(
+        "yaml Core Schema: null / ~ / empty",
+        libdata::core::is_null([bor]doc, kn1) and
+        libdata::core::is_null([bor]doc, kn2) and
+        libdata::core::is_null([bor]doc, kn3),
+    );
+
+    var[mut] bt: bol = false;
+    when(libdata::core::get_bool([bor]doc, doc.root, "b_true")) { on(v) { bt = v; } * {} };
+    var[mut] bf: bol = true;
+    when(libdata::core::get_bool([bor]doc, doc.root, "b_false")) { on(v) { bf = v; } * {} };
+    bad = bad + expect_yaml("yaml Core Schema: True/FALSE booleans", bt and not bf);
+
+    // YAML 1.1 legacy words stay KIND_STR in YAML 1.2.2 Core Schema.
+    var[mut] y11_ok: bol = true;
+    when(libdata::core::get_str([bor]doc, doc.root, "v11_yes")) { on(s) { if (s != "yes") { y11_ok = false; }; } * { y11_ok = false; } };
+    when(libdata::core::get_str([bor]doc, doc.root, "v11_no")) { on(s) { if (s != "no") { y11_ok = false; }; } * { y11_ok = false; } };
+    when(libdata::core::get_str([bor]doc, doc.root, "v11_on")) { on(s) { if (s != "on") { y11_ok = false; }; } * { y11_ok = false; } };
+    when(libdata::core::get_str([bor]doc, doc.root, "v11_off")) { on(s) { if (s != "off") { y11_ok = false; }; } * { y11_ok = false; } };
+    bad = bad + expect_yaml("yaml 1.2 safety: yes/no/on/off stay KIND_STR", y11_ok);
+
+    // 010 is decimal 10 (not octal 8), 0o755 is 493, 0xDEAD is 57005.
+    var[mut] i010: int = 0;
+    when(libdata::core::get_int([bor]doc, doc.root, "i_lead0")) { on(v) { i010 = v; } * {} };
+    var[mut] ioct: int = 0;
+    when(libdata::core::get_int([bor]doc, doc.root, "i_oct")) { on(v) { ioct = v; } * {} };
+    var[mut] ihex: int = 0;
+    when(libdata::core::get_int([bor]doc, doc.root, "i_hex")) { on(v) { ihex = v; } * {} };
+    bad = bad + expect_yaml("yaml Core Schema: 010==10, 0o755==493, 0xDEAD==57005", i010 == 10 and ioct == 493 and ihex == 57005);
+
+    var[mut] finf_ok: bol = false;
+    when(libdata::core::get_flt([bor]doc, doc.root, "f_inf")) { on(v) { finf_ok = .is_inf(v) and v > 0.0; } * {} };
+    var[mut] fninf_ok: bol = false;
+    when(libdata::core::get_flt([bor]doc, doc.root, "f_ninf")) { on(v) { fninf_ok = .is_inf(v) and v < 0.0; } * {} };
+    var[mut] fnan_ok: bol = false;
+    when(libdata::core::get_flt([bor]doc, doc.root, "f_nan")) { on(v) { fnan_ok = .is_nan(v); } * {} };
+    bad = bad + expect_yaml("yaml Core Schema: .inf / -.Inf / .NaN", finf_ok and fninf_ok and fnan_ok);
+
+    // Explicit tags !!str and !!int.
+    var[mut] tstr_ok: bol = false;
+    when(libdata::core::get_str([bor]doc, doc.root, "tagged_str")) { on(s) { tstr_ok = s == "123"; } * {} };
+    var[mut] tint_ok: bol = false;
+    when(libdata::core::get_int([bor]doc, doc.root, "tagged_int")) { on(v) { tint_ok = v == 456; } * {} };
+    bad = bad + expect_yaml("yaml tags: !!str 123 and !!int '456'", tstr_ok and tint_ok);
+
+    // Quoted strings, flow collections, compact nested seq-of-maps, explicit ? key.
+    var[mut] sq_ok: bol = false;
+    when(libdata::core::get_str([bor]doc, doc.root, "sq")) { on(s) { sq_ok = s == "it's ok"; } * {} };
+    var[mut] exp_ok: bol = false;
+    when(libdata::core::get_str([bor]doc, doc.root, "explicit_k")) { on(s) { exp_ok = s == "explicit_v"; } * {} };
+    var nested_id: int = libdata::core::get_key([bor]doc, doc.root, "nested");
+    var n1_id: int = libdata::core::get_at([bor]doc, nested_id, 1);
+    var[mut] n1_name: bol = false;
+    when(libdata::core::get_str([bor]doc, n1_id, "name")) { on(s) { n1_name = s == "second"; } * {} };
+    var seq_same_id: int = libdata::core::get_key([bor]doc, doc.root, "seq_same_indent");
+    bad = bad + expect_yaml(
+        "yaml collections: quotes + explicit key + compact seq-of-maps + same-indent seq",
+        sq_ok and exp_ok and n1_name and libdata::core::len_of([bor]doc, seq_same_id) == 2,
+    );
+
+    // Emitter quotes yes/no/on/off for YAML 1.1 safety and preserves roundtrip doc_eq.
+    var emitted: str = libdata::yaml::format([bor]doc, doc.root) || on(_e) { return bad + 1; };
+    bad = bad + expect_yaml("yaml writer: quotes yes for YAML 1.1 safety", std::strn::find(emitted, "\"yes\"") >= 0);
+    var reparsed: libdata::core::Doc = libdata::yaml::parse(emitted) || on(_e) { return bad + 1; };
+    bad = bad + expect_yaml("yaml writer: format -> parse roundtrip doc_eq", libdata::core::doc_eq([bor]doc, doc.root, [bor]reparsed, reparsed.root));
+
+    return bad;
+};
+
+pro test_yaml_block_scalars_and_multidoc(): int = {
+    var[mut] bad: int = 0;
+
+    var blk_src: str =
+    "lit_clip: |\n" +
+    "  line1\n" +
+    "  line2\n" +
+    "\n" +
+    "lit_strip: |-\n" +
+    "  line1\n" +
+    "  line2\n" +
+    "\n" +
+    "lit_keep: |+\n" +
+    "  a\n" +
+    "\n" +
+    "fold_clip: >\n" +
+    "  hello\n" +
+    "  world\n" +
+    "\n" +
+    "  next para\n" +
+    "ind_explicit: |2-\n" +
+    "    two spaces\n" +
+    "  flush\n";
+
+    var doc: libdata::core::Doc = libdata::yaml::parse(blk_src) || on(_e) { return bad + 1; };
+    var[mut] lc: str = "";
+    when(libdata::core::get_str([bor]doc, doc.root, "lit_clip")) { on(s) { lc = s; } * {} };
+    var[mut] ls: str = "";
+    when(libdata::core::get_str([bor]doc, doc.root, "lit_strip")) { on(s) { ls = s; } * {} };
+    var[mut] lk: str = "";
+    when(libdata::core::get_str([bor]doc, doc.root, "lit_keep")) { on(s) { lk = s; } * {} };
+    var[mut] fc: str = "";
+    when(libdata::core::get_str([bor]doc, doc.root, "fold_clip")) { on(s) { fc = s; } * {} };
+    var[mut] ie: str = "";
+    when(libdata::core::get_str([bor]doc, doc.root, "ind_explicit")) { on(s) { ie = s; } * {} };
+
+    bad = bad + expect_yaml("yaml block | clip", lc == "line1\nline2\n");
+    bad = bad + expect_yaml("yaml block |- strip", ls == "line1\nline2");
+    bad = bad + expect_yaml("yaml block |+ keep", lk == "a\n\n");
+    bad = bad + expect_yaml("yaml block > folded", fc == "hello world\nnext para\n");
+    bad = bad + expect_yaml("yaml block |2- explicit indent", ie == "  two spaces\nflush");
+
+    // Multi-document stream --- / ... and format_all roundtrip.
+    var multi: str = "---\nfirst: 1\n...\n---\nsecond: 2\n---\n- 3\n- 4\n";
+    var docs: vec[libdata::core::Doc] = libdata::yaml::parse_all(multi) || on(_e) { return bad + 1; };
+    bad = bad + expect_yaml("yaml multi-doc: parsed 3 docs", .len(docs) == 3);
+    var mopts: libdata::yaml::YamlFmtOpts = libdata::yaml::fmt_default();
+    var mfmt: str = libdata::yaml::format_all([bor]docs, [bor]mopts) || on(_e) { return bad + 1; };
+    var docs2: vec[libdata::core::Doc] = libdata::yaml::parse_all(mfmt) || on(_e) { return bad + 1; };
+    bad = bad + expect_yaml(
+        "yaml multi-doc: format_all roundtrip",
+        .len(docs2) == 3 and
+        libdata::core::doc_eq([bor]docs[0], docs[0].root, [bor]docs2[0], docs2[0].root) and
+        libdata::core::doc_eq([bor]docs[2], docs[2].root, [bor]docs2[2], docs2[2].root),
+    );
+
+    // Multi-document stream with top-level block scalar followed by --- marker.
+    var top_blk: str = "---\n|\nhello\nworld\n---\nsecond: 2\n...\n";
+    var top_docs: vec[libdata::core::Doc] = libdata::yaml::parse_all(top_blk) || on(_e) { return bad + 1; };
+    var[mut] top_s0: str = "";
+    if (.len(top_docs) == 2) {
+        when(libdata::core::as_str([bor]top_docs[0], top_docs[0].root)) { on(s) { top_s0 = s; } * {} };
+    };
+    bad = bad + expect_yaml("yaml multi-doc: root block scalar ends at ---", .len(top_docs) == 2 and top_s0 == "hello\nworld\n");
+
+    // prefer_block_scalars roundtrip on "\n", "\n\n", and leading-space multiline string in sequence.
+    var[mut] bdoc: libdata::core::Doc = libdata::core::doc_new();
+    var sp0: libdata::core::Span = libdata::core::span_empty();
+    var bs_nl: int = libdata::core::add_str([mut, bor]bdoc, "\n", sp0);
+    var bs_nl2: int = libdata::core::add_str([mut, bor]bdoc, "\n\n", sp0);
+    var bs_sp: int = libdata::core::add_str([mut, bor]bdoc, "  indented\nline2\n", sp0);
+    var bs_pl: int = libdata::core::add_str([mut, bor]bdoc, "alpha\nbeta", sp0);
+    var bs_arr: int = libdata::core::add_array([mut, bor]bdoc, {}, sp0);
+    libdata::core::array_push([mut, bor]bdoc, bs_arr, bs_sp) || on(_e) { bad = bad + 1; };
+    libdata::core::array_push([mut, bor]bdoc, bs_arr, bs_pl) || on(_e) { bad = bad + 1; };
+    var bs_root: int = libdata::core::add_object([mut, bor]bdoc, {}, sp0);
+    libdata::core::object_set([mut, bor]bdoc, bs_root, "nl", sp0, bs_nl) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]bdoc, bs_root, "nl2", sp0, bs_nl2) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]bdoc, bs_root, "items", sp0, bs_arr) || on(_e) { bad = bad + 1; };
+    bdoc.root = bs_root;
+    var[mut] bopts: libdata::yaml::YamlFmtOpts = libdata::yaml::fmt_default();
+    bopts.prefer_block_scalars = true;
+    var bfmt: str = libdata::yaml::format_with([bor]bdoc, bdoc.root, [bor]bopts) || on(_e) { return bad + 1; };
+    var brep: libdata::core::Doc = libdata::yaml::parse(bfmt) || on(_e) { return bad + 1; };
+    bad = bad + expect_yaml("yaml writer: prefer_block_scalars roundtrip", libdata::core::doc_eq([bor]bdoc, bdoc.root, [bor]brep, brep.root));
+
+    return bad;
+};
+
+pro test_yaml_anchors_and_security(): int = {
+    var[mut] bad: int = 0;
+
+    // Valid anchor and alias resolution.
+    var anch_src: str = "base: &b\n  host: localhost\n  port: 5432\nreplica: *b\n";
+    var adoc: libdata::core::Doc = libdata::yaml::parse(anch_src) || on(_e) { return bad + 1; };
+    var base_id: int = libdata::core::get_key([bor]adoc, adoc.root, "base");
+    var rep_id: int = libdata::core::get_key([bor]adoc, adoc.root, "replica");
+    bad = bad + expect_yaml("yaml anchor/alias: replica equals base", libdata::core::doc_eq([bor]adoc, base_id, [bor]adoc, rep_id));
+
+    // Cyclic alias immediately rejected with CyclicAlias.
+    var cyc_src: str = "a: &self [*self]\n";
+    var[mut] cyc_rejected: bol = false;
+    var _cd: libdata::core::Doc = libdata::yaml::parse(cyc_src) || on(e) {
+        cyc_rejected = libdata::core::error_kind_name(e.kind) == "cyclic_alias";
+        bad = bad + expect_yaml("yaml security: cyclic alias rejected", cyc_rejected);
+
+        // Billion-laughs alias bomb rejected with LimitAlias.
+        var bomb: str =
+        "a: &a [\"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\"]\n" +
+        "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\n" +
+        "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]\n" +
+        "d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]\n" +
+        "e: [*d, *d, *d, *d, *d, *d, *d, *d, *d]\n";
+        var[mut] bomb_rejected: bol = false;
+        var _bd: libdata::core::Doc = libdata::yaml::parse(bomb) || on(e2) {
+            bomb_rejected = libdata::core::error_kind_name(e2.kind) == "limit_alias";
+            return bad + expect_yaml("yaml security: billion-laughs rejected with LimitAlias", bomb_rejected);
+        };
+        return bad + 1;
+    };
+    return bad + 1;
+};
+
+pro test_yaml_all(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_yaml_core_schema_and_collections();
+    bad = bad + test_yaml_block_scalars_and_multidoc();
+    bad = bad + test_yaml_anchors_and_security();
+    return bad;
+};

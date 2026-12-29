@@ -16,6 +16,7 @@ pro[] main(): int = {
     bad = bad + test_core_all();
     bad = bad + test_json_all();
     bad = bad + test_toml_all();
+    bad = bad + test_yaml_all();
     std::io::echo_str("failures: " + std::fmt::int_to_str(bad));
     return bad;
 };
