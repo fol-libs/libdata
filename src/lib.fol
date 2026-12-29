@@ -1,5 +1,6 @@
 // Top-level libdata library facade.
 
 use std: pkg = {"std"};
+use[exp] core: loc = {"core"};
 
 con[exp] VERSION: str = "0.1.0";

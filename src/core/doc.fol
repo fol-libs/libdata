@@ -1,0 +1,370 @@
+// Arena-indexed DOM types, node builders, container mutators, and subtree cloning.
+
+typ[exp] Pair: rec = {
+    key: str,
+    key_span: Span,
+    val: int,
+};
+
+typ[exp] Node: rec = {
+    kind: int,
+    bol_val: bol,
+    int_val: int,
+    flt_val: flt,
+    str_val: str,
+    raw_bytes: vec[u8],
+    is_raw_bytes: bol,
+    dt_val: DateTime,
+    items: vec[int],
+    pairs: vec[Pair],
+};
+
+typ[exp] Doc: rec = {
+    nodes: vec[Node],
+    spans: vec[Span],
+    root: int,
+};
+
+fun[exp] doc_new(): Doc = {
+    return { nodes = {}, spans = {}, root = none_id() };
+};
+
+fun node_base(kind: int): Node = {
+    return {
+        kind = kind,
+        bol_val = false,
+        int_val = 0,
+        flt_val = 0.0,
+        str_val = "",
+        raw_bytes = {},
+        is_raw_bytes = false,
+        dt_val = datetime_empty(),
+        items = {},
+        pairs = {},
+    };
+};
+
+// Append node into arena, recording span only when track_spans is true.
+pro[exp] doc_push_node(doc[mut, bor]: Doc, nd: Node, sp: Span, track_spans: bol): int = {
+    var id: int = .len(doc.nodes);
+    doc.nodes.push([mov]nd);
+    if (track_spans) {
+        while (.len(doc.spans) < id) {
+            doc.spans.push(span_empty());
+        };
+        doc.spans.push(sp);
+    };
+    return id;
+};
+
+pro[exp] add_null(doc[mut, bor]: Doc, sp: Span): int = {
+    return doc_push_node(doc, node_base(KIND_NULL), sp, true);
+};
+
+pro[exp] add_bool(doc[mut, bor]: Doc, v: bol, sp: Span): int = {
+    var[mut] nd: Node = node_base(KIND_BOOL);
+    nd.bol_val = v;
+    return doc_push_node(doc, [mov]nd, sp, true);
+};
+
+pro[exp] add_int(doc[mut, bor]: Doc, v: int, sp: Span): int = {
+    var[mut] nd: Node = node_base(KIND_INT);
+    nd.int_val = v;
+    return doc_push_node(doc, [mov]nd, sp, true);
+};
+
+pro[exp] add_flt(doc[mut, bor]: Doc, v: flt, sp: Span): int = {
+    var[mut] nd: Node = node_base(KIND_FLT);
+    nd.flt_val = normalize_nan(v);
+    return doc_push_node(doc, [mov]nd, sp, true);
+};
+
+pro[exp] add_str(doc[mut, bor]: Doc, v: str, sp: Span): int = {
+    var[mut] nd: Node = node_base(KIND_STR);
+    nd.str_val = v;
+    return doc_push_node(doc, [mov]nd, sp, true);
+};
+
+pro[exp] add_raw_bytes(doc[mut, bor]: Doc, b: vec[u8], sp: Span): int = {
+    var[mut] nd: Node = node_base(KIND_STR);
+    nd.raw_bytes = [mov]b;
+    nd.is_raw_bytes = true;
+    return doc_push_node(doc, [mov]nd, sp, true);
+};
+
+pro[exp] add_datetime(doc[mut, bor]: Doc, dt: DateTime, sp: Span): int = {
+    var[mut] nd: Node = node_base(KIND_DATETIME);
+    nd.dt_val = dt;
+    return doc_push_node(doc, [mov]nd, sp, true);
+};
+
+pro[exp] add_array(doc[mut, bor]: Doc, items: vec[int], sp: Span): int = {
+    var[mut] nd: Node = node_base(KIND_ARRAY);
+    nd.items = [mov]items;
+    return doc_push_node(doc, [mov]nd, sp, true);
+};
+
+pro[exp] add_object(doc[mut, bor]: Doc, pairs: vec[Pair], sp: Span): int = {
+    var[mut] nd: Node = node_base(KIND_OBJECT);
+    nd.pairs = [mov]pairs;
+    return doc_push_node(doc, [mov]nd, sp, true);
+};
+
+// Tracked variants that honor limits.track_spans during parsing.
+pro[exp] push_null(doc[mut, bor]: Doc, sp: Span, track: bol): int = {
+    return doc_push_node(doc, node_base(KIND_NULL), sp, track);
+};
+
+pro[exp] push_bool(doc[mut, bor]: Doc, v: bol, sp: Span, track: bol): int = {
+    var[mut] nd: Node = node_base(KIND_BOOL);
+    nd.bol_val = v;
+    return doc_push_node(doc, [mov]nd, sp, track);
+};
+
+pro[exp] push_int(doc[mut, bor]: Doc, v: int, sp: Span, track: bol): int = {
+    var[mut] nd: Node = node_base(KIND_INT);
+    nd.int_val = v;
+    return doc_push_node(doc, [mov]nd, sp, track);
+};
+
+pro[exp] push_flt(doc[mut, bor]: Doc, v: flt, sp: Span, track: bol): int = {
+    var[mut] nd: Node = node_base(KIND_FLT);
+    nd.flt_val = normalize_nan(v);
+    return doc_push_node(doc, [mov]nd, sp, track);
+};
+
+pro[exp] push_str(doc[mut, bor]: Doc, v: str, sp: Span, track: bol): int = {
+    var[mut] nd: Node = node_base(KIND_STR);
+    nd.str_val = v;
+    return doc_push_node(doc, [mov]nd, sp, track);
+};
+
+pro[exp] push_datetime(doc[mut, bor]: Doc, dt: DateTime, sp: Span, track: bol): int = {
+    var[mut] nd: Node = node_base(KIND_DATETIME);
+    nd.dt_val = dt;
+    return doc_push_node(doc, [mov]nd, sp, track);
+};
+
+pro[exp] push_array(doc[mut, bor]: Doc, items: vec[int], sp: Span, track: bol): int = {
+    var[mut] nd: Node = node_base(KIND_ARRAY);
+    nd.items = [mov]items;
+    return doc_push_node(doc, [mov]nd, sp, track);
+};
+
+pro[exp] push_object(doc[mut, bor]: Doc, pairs: vec[Pair], sp: Span, track: bol): int = {
+    var[mut] nd: Node = node_base(KIND_OBJECT);
+    nd.pairs = [mov]pairs;
+    return doc_push_node(doc, [mov]nd, sp, track);
+};
+
+pro[exp] array_push(doc[mut, bor]: Doc, arr_id: int, elem_id: int): non / DataError = {
+    if (arr_id < 0 or arr_id >= .len(doc.nodes)) {
+        report make_error(ErrorKind::IndexOutOfBounds, span_empty(), "", "invalid array node id");
+    };
+    if (doc.nodes[arr_id].kind != KIND_ARRAY) {
+        report make_error(ErrorKind::TypeMismatch, span_of([bor]doc, arr_id), "", "expected array node");
+    };
+    var[mut] nd: Node = doc.nodes[arr_id];
+    nd.items.push(elem_id);
+    doc.nodes[arr_id] = [mov]nd;
+    return;
+};
+
+pro[exp] object_set(doc[mut, bor]: Doc, obj_id: int, key: str, key_span: Span, val_id: int): non / DataError = {
+    if (obj_id < 0 or obj_id >= .len(doc.nodes)) {
+        report make_error(ErrorKind::IndexOutOfBounds, span_empty(), "", "invalid object node id");
+    };
+    if (doc.nodes[obj_id].kind != KIND_OBJECT) {
+        report make_error(ErrorKind::TypeMismatch, span_of([bor]doc, obj_id), "", "expected object node");
+    };
+    var[mut] nd: Node = doc.nodes[obj_id];
+    var n: int = .len(nd.pairs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (nd.pairs[i].key == key) {
+            nd.pairs[i] = { key = key, key_span = key_span, val = val_id };
+            doc.nodes[obj_id] = [mov]nd;
+            return;
+        };
+        i = i + 1;
+    };
+    var p: Pair = { key = key, key_span = key_span, val = val_id };
+    nd.pairs.push([mov]p);
+    doc.nodes[obj_id] = [mov]nd;
+    return;
+};
+
+pro[exp] object_remove(doc[mut, bor]: Doc, obj_id: int, key: str): bol / DataError = {
+    if (obj_id < 0 or obj_id >= .len(doc.nodes)) {
+        report make_error(ErrorKind::IndexOutOfBounds, span_empty(), "", "invalid object node id");
+    };
+    if (doc.nodes[obj_id].kind != KIND_OBJECT) {
+        report make_error(ErrorKind::TypeMismatch, span_of([bor]doc, obj_id), "", "expected object node");
+    };
+    var nd: Node = doc.nodes[obj_id];
+    var n: int = .len(nd.pairs);
+    var[mut] kept: vec[Pair] = {};
+    var[mut] found: bol = false;
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (nd.pairs[i].key == key and not found) {
+            found = true;
+        } else {
+            kept.push(nd.pairs[i]);
+        };
+        i = i + 1;
+    };
+    if (found) {
+        var[mut] updated: Node = nd;
+        updated.pairs = [mov]kept;
+        doc.nodes[obj_id] = [mov]updated;
+    };
+    return found;
+};
+
+// Deep-clone a subtree from src into dst, preserving spans and key_spans.
+pro[exp] clone_subtree(dst[mut, bor]: Doc, src[bor]: Doc, src_id: int): int = {
+    if (src_id < 0 or src_id >= .len(src.nodes)) { return none_id(); };
+    var sp: Span = span_of(src, src_id);
+    var track: bol = .len(src.spans) > 0 or .len(dst.spans) > 0;
+    var k: int = src.nodes[src_id].kind;
+    when(k) {
+        case(KIND_NULL) { return push_null(dst, sp, track); }
+        case(KIND_BOOL) { return push_bool(dst, src.nodes[src_id].bol_val, sp, track); }
+        case(KIND_INT) { return push_int(dst, src.nodes[src_id].int_val, sp, track); }
+        case(KIND_FLT) { return push_flt(dst, src.nodes[src_id].flt_val, sp, track); }
+        case(KIND_STR) {
+            if (src.nodes[src_id].is_raw_bytes) {
+                var[mut] nd: Node = node_base(KIND_STR);
+                nd.raw_bytes = src.nodes[src_id].raw_bytes;
+                nd.is_raw_bytes = true;
+                return doc_push_node(dst, [mov]nd, sp, track);
+            };
+            return push_str(dst, src.nodes[src_id].str_val, sp, track);
+        }
+        case(KIND_DATETIME) { return push_datetime(dst, src.nodes[src_id].dt_val, sp, track); }
+        case(KIND_ARRAY) {
+            var n: int = .len(src.nodes[src_id].items);
+            var[mut] out_items: vec[int] = {};
+            var[mut] i: int = 0;
+            while (i < n) {
+                var cid: int = clone_subtree(dst, src, src.nodes[src_id].items[i]);
+                out_items.push(cid);
+                i = i + 1;
+            };
+            return push_array(dst, [mov]out_items, sp, track);
+        }
+        case(KIND_OBJECT) {
+            var n: int = .len(src.nodes[src_id].pairs);
+            var[mut] out_pairs: vec[Pair] = {};
+            var[mut] i: int = 0;
+            while (i < n) {
+                var p: Pair = src.nodes[src_id].pairs[i];
+                var cv: int = clone_subtree(dst, src, p.val);
+                var np: Pair = { key = p.key, key_span = p.key_span, val = cv };
+                out_pairs.push([mov]np);
+                i = i + 1;
+            };
+            return push_object(dst, [mov]out_pairs, sp, track);
+        }
+        * { return none_id(); }
+    };
+    return none_id();
+};
+
+// Budget-checked deep clone for bounded alias expansion and merge operations.
+pro[exp] clone_subtree_budgeted(
+    dst[mut, bor]: Doc,
+    src[bor]: Doc,
+    src_id: int,
+    depth: int,
+    as_alias: bol,
+    budget[mut, bor]: Budget,
+    sp_override: Span,
+    path: str,
+): int / DataError = {
+    check_depth([bor]budget.limits, sp_override, path, depth) || report;
+    if (src_id < 0 or src_id >= .len(src.nodes)) {
+        report make_error(ErrorKind::IndexOutOfBounds, sp_override, path, "invalid source node id");
+    };
+    var k: int = src.nodes[src_id].kind;
+    var[mut] extra: int = 0;
+    if (k == KIND_STR) {
+        if (src.nodes[src_id].is_raw_bytes) {
+            extra = .len(src.nodes[src_id].raw_bytes);
+        } else {
+            extra = .len(src.nodes[src_id].str_val);
+        };
+    };
+    charge_node(budget, sp_override, path, extra) || report;
+    if (as_alias) {
+        charge_alias(budget, sp_override, path, extra) || report;
+    };
+    var track: bol = budget.limits.track_spans;
+    var[mut] sp: Span = sp_override;
+    if (not as_alias and sp_override.start == 0 and sp_override.end == 0 and sp_override.line == 0 and sp_override.col == 0) {
+        sp = span_of(src, src_id);
+    };
+    when(k) {
+        case(KIND_NULL) { return push_null(dst, sp, track); }
+        case(KIND_BOOL) { return push_bool(dst, src.nodes[src_id].bol_val, sp, track); }
+        case(KIND_INT) { return push_int(dst, src.nodes[src_id].int_val, sp, track); }
+        case(KIND_FLT) { return push_flt(dst, src.nodes[src_id].flt_val, sp, track); }
+        case(KIND_STR) {
+            if (src.nodes[src_id].is_raw_bytes) {
+                var[mut] nd: Node = node_base(KIND_STR);
+                nd.raw_bytes = src.nodes[src_id].raw_bytes;
+                nd.is_raw_bytes = true;
+                return doc_push_node(dst, [mov]nd, sp, track);
+            };
+            return push_str(dst, src.nodes[src_id].str_val, sp, track);
+        }
+        case(KIND_DATETIME) { return push_datetime(dst, src.nodes[src_id].dt_val, sp, track); }
+        case(KIND_ARRAY) {
+            var n: int = .len(src.nodes[src_id].items);
+            var[mut] out_items: vec[int] = {};
+            var[mut] i: int = 0;
+            while (i < n) {
+                var cid: int = clone_subtree_budgeted(
+                    dst,
+                    src,
+                    src.nodes[src_id].items[i],
+                    depth + 1,
+                    as_alias,
+                    budget,
+                    sp_override,
+                    path,
+                ) || report;
+                out_items.push(cid);
+                i = i + 1;
+            };
+            return push_array(dst, [mov]out_items, sp, track);
+        }
+        case(KIND_OBJECT) {
+            var n: int = .len(src.nodes[src_id].pairs);
+            check_keys([bor]budget.limits, sp_override, path, n) || report;
+            var[mut] out_pairs: vec[Pair] = {};
+            var[mut] i: int = 0;
+            while (i < n) {
+                var p: Pair = src.nodes[src_id].pairs[i];
+                charge_bytes(budget, sp_override, path, .len(p.key)) || report;
+                var cv: int = clone_subtree_budgeted(
+                    dst,
+                    src,
+                    p.val,
+                    depth + 1,
+                    as_alias,
+                    budget,
+                    sp_override,
+                    path,
+                ) || report;
+                var np: Pair = { key = p.key, key_span = p.key_span, val = cv };
+                out_pairs.push([mov]np);
+                i = i + 1;
+            };
+            return push_object(dst, [mov]out_pairs, sp, track);
+        }
+        * { return none_id(); }
+    };
+    return none_id();
+};

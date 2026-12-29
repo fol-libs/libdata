@@ -1,0 +1,283 @@
+// Byte buffer utilities, UTF-8 validation, UTF-16 helpers, hex parsing, and line/col indexing.
+
+fun[exp] to_u8(n: int): u8 = {
+    var masked: int = .bit_and(n, 255);
+    return .narrow(masked) || 0;
+};
+
+fun[exp] u8_to_int(b: u8): int = {
+    return .widen(b);
+};
+
+fun[exp] bytes_eq(a[bor]: vec[u8], b[bor]: vec[u8]): bol = {
+    var na: int = .len(a);
+    if (na != .len(b)) { return false; };
+    var[mut] i: int = 0;
+    while (i < na) {
+        if (a[i] != b[i]) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fun[exp] bytes_cmp(a[bor]: vec[u8], b[bor]: vec[u8]): int = {
+    var na: int = .len(a);
+    var nb: int = .len(b);
+    var lim: int = .min(na, nb);
+    var[mut] i: int = 0;
+    while (i < lim) {
+        var ba: int = u8_to_int(a[i]);
+        var bb: int = u8_to_int(b[i]);
+        if (ba < bb) { return 0 - 1; };
+        if (ba > bb) { return 1; };
+        i = i + 1;
+    };
+    if (na < nb) { return 0 - 1; };
+    if (na > nb) { return 1; };
+    return 0;
+};
+
+fun[exp] str_cmp_bytes(a: str, b: str): int = {
+    var ba: vec[u8] = .str_bytes(a);
+    var bb: vec[u8] = .str_bytes(b);
+    return bytes_cmp([bor]ba, [bor]bb);
+};
+
+fun[exp] bytes_slice(a[bor]: vec[u8], start: int, end_ex: int): vec[u8] = {
+    var n: int = .len(a);
+    var lo: int = .max(0, .min(start, n));
+    var hi: int = .max(lo, .min(end_ex, n));
+    var[mut] out: vec[u8] = {};
+    out.reserve(hi - lo);
+    var[mut] i: int = lo;
+    while (i < hi) {
+        out.push(a[i]);
+        i = i + 1;
+    };
+    return out;
+};
+
+pro[exp] bytes_push_str(dst[mut, bor]: vec[u8], s: str): non = {
+    var raw: vec[u8] = .str_bytes(s);
+    var n: int = .len(raw);
+    var[mut] i: int = 0;
+    while (i < n) {
+        dst.push(raw[i]);
+        i = i + 1;
+    };
+    return;
+};
+
+pro[exp] bytes_push_vec(dst[mut, bor]: vec[u8], src[bor]: vec[u8]): non = {
+    var n: int = .len(src);
+    var[mut] i: int = 0;
+    while (i < n) {
+        dst.push(src[i]);
+        i = i + 1;
+    };
+    return;
+};
+
+fun[exp] is_valid_utf8(b[bor]: vec[u8]): bol = {
+    return .utf8_prefix_len(b) == .len(b);
+};
+
+// Compute 1-based line and column span at byte offset.
+fun[exp] line_col_at(b[bor]: vec[u8], offset: int): Span = {
+    var n: int = .len(b);
+    var lim: int = .max(0, .min(offset, n));
+    var[mut] line: int = 1;
+    var[mut] col: int = 1;
+    var[mut] i: int = 0;
+    while (i < lim) {
+        var c: int = u8_to_int(b[i]);
+        if (c == 10) {
+            line = line + 1;
+            col = 1;
+            i = i + 1;
+        } else if (c == 13) {
+            line = line + 1;
+            col = 1;
+            if (i + 1 < lim and u8_to_int(b[i + 1]) == 10) {
+                i = i + 2;
+            } else {
+                i = i + 1;
+            };
+        } else {
+            col = col + 1;
+            i = i + 1;
+        };
+    };
+    var end_off: int = .min(lim + 1, n);
+    return span_make(lim, end_off, line, col);
+};
+
+fun[exp] validate_utf8(b[bor]: vec[u8]): non / DataError = {
+    var valid_len: int = .utf8_prefix_len(b);
+    if (valid_len == .len(b)) {
+        return;
+    };
+    var sp: Span = line_col_at(b, valid_len);
+    report make_error(ErrorKind::InvalidUtf8, sp, "", "invalid UTF-8 byte sequence");
+};
+
+fun[exp] is_high_surrogate(cp: int): bol = {
+    return cp >= 55296 and cp <= 56319;
+};
+
+fun[exp] is_low_surrogate(cp: int): bol = {
+    return cp >= 56320 and cp <= 57343;
+};
+
+fun[exp] is_surrogate(cp: int): bol = {
+    return cp >= 55296 and cp <= 57343;
+};
+
+fun[exp] decode_surrogate_pair(hi: int, lo: int): int = {
+    return 65536 + (hi - 55296) * 1024 + (lo - 56320);
+};
+
+// Encode a Unicode scalar value into UTF-8 bytes.
+pro[exp] encode_utf8_cp(out[mut, bor]: vec[u8], cp: int): bol = {
+    if (cp < 0 or cp > 1114111 or is_surrogate(cp)) {
+        return false;
+    };
+    if (cp <= 127) {
+        out.push(to_u8(cp));
+    } else if (cp <= 2047) {
+        out.push(to_u8(192 + .shr(cp, 6)));
+        out.push(to_u8(128 + .bit_and(cp, 63)));
+    } else if (cp <= 65535) {
+        out.push(to_u8(224 + .shr(cp, 12)));
+        out.push(to_u8(128 + .bit_and(.shr(cp, 6), 63)));
+        out.push(to_u8(128 + .bit_and(cp, 63)));
+    } else {
+        out.push(to_u8(240 + .shr(cp, 18)));
+        out.push(to_u8(128 + .bit_and(.shr(cp, 12), 63)));
+        out.push(to_u8(128 + .bit_and(.shr(cp, 6), 63)));
+        out.push(to_u8(128 + .bit_and(cp, 63)));
+    };
+    return true;
+};
+
+fun[exp] hex_val(c: int): int = {
+    if (c >= 48 and c <= 57) { return c - 48; };
+    if (c >= 65 and c <= 70) { return c - 55; };
+    if (c >= 97 and c <= 102) { return c - 87; };
+    return 0 - 1;
+};
+
+fun[exp] parse_hex_range(b[bor]: vec[u8], start: int, count: int): int = {
+    if (count <= 0 or start < 0 or start + count > .len(b)) {
+        return 0 - 1;
+    };
+    var[mut] acc: int = 0;
+    var[mut] i: int = 0;
+    while (i < count) {
+        var d: int = hex_val(u8_to_int(b[start + i]));
+        if (d < 0) { return 0 - 1; };
+        acc = .shl(acc, 4) + d;
+        i = i + 1;
+    };
+    return acc;
+};
+
+fun[exp] fmt_hex4_upper(cp: int): str = {
+    var digits: str = "0123456789ABCDEF";
+    var d3: str = .str_sub(digits, .bit_and(.shr(cp, 12), 15), 1);
+    var d2: str = .str_sub(digits, .bit_and(.shr(cp, 8), 15), 1);
+    var d1: str = .str_sub(digits, .bit_and(.shr(cp, 4), 15), 1);
+    var d0: str = .str_sub(digits, .bit_and(cp, 15), 1);
+    return d3 + d2 + d1 + d0;
+};
+
+fun[exp] fmt_hex4_lower(cp: int): str = {
+    var digits: str = "0123456789abcdef";
+    var d3: str = .str_sub(digits, .bit_and(.shr(cp, 12), 15), 1);
+    var d2: str = .str_sub(digits, .bit_and(.shr(cp, 8), 15), 1);
+    var d1: str = .str_sub(digits, .bit_and(.shr(cp, 4), 15), 1);
+    var d0: str = .str_sub(digits, .bit_and(cp, 15), 1);
+    return d3 + d2 + d1 + d0;
+};
+
+// Decode one UTF-8 scalar value at index i and return packed (cp << 4) | byte_len.
+fun decode_utf8_step(b[bor]: vec[u8], i: int): int = {
+    var n: int = .len(b);
+    var b0: int = u8_to_int(b[i]);
+    if (b0 < 128) {
+        return .shl(b0, 4) + 1;
+    };
+    if (b0 >= 194 and b0 <= 223 and i + 1 < n) {
+        var b1: int = u8_to_int(b[i + 1]);
+        var cp: int = .shl(b0 - 192, 6) + (b1 - 128);
+        return .shl(cp, 4) + 2;
+    };
+    if (b0 >= 224 and b0 <= 239 and i + 2 < n) {
+        var b1: int = u8_to_int(b[i + 1]);
+        var b2: int = u8_to_int(b[i + 2]);
+        var cp: int = .shl(b0 - 224, 12) + .shl(b1 - 128, 6) + (b2 - 128);
+        return .shl(cp, 4) + 3;
+    };
+    if (b0 >= 240 and b0 <= 244 and i + 3 < n) {
+        var b1: int = u8_to_int(b[i + 1]);
+        var b2: int = u8_to_int(b[i + 2]);
+        var b3: int = u8_to_int(b[i + 3]);
+        var cp: int = .shl(b0 - 240, 18) + .shl(b1 - 128, 12) + .shl(b2 - 128, 6) + (b3 - 128);
+        return .shl(cp, 4) + 4;
+    };
+    return .shl(b0, 4) + 1;
+};
+
+// Compare two UTF-8 strings by RFC 8785 UTF-16 code-unit order.
+fun[exp] utf16_cmp(a: str, b: str): int = {
+    var ba: vec[u8] = .str_bytes(a);
+    var bb: vec[u8] = .str_bytes(b);
+    var na: int = .len(ba);
+    var nb: int = .len(bb);
+    var[mut] ia: int = 0;
+    var[mut] ib: int = 0;
+    var[mut] pend_a: int = 0 - 1;
+    var[mut] pend_b: int = 0 - 1;
+    while (true) {
+        var[mut] ua: int = 0 - 1;
+        if (pend_a >= 0) {
+            ua = pend_a;
+            pend_a = 0 - 1;
+        } else if (ia < na) {
+            var pa: int = decode_utf8_step([bor]ba, ia);
+            var cpa: int = .shr(pa, 4);
+            ia = ia + .bit_and(pa, 15);
+            if (cpa > 65535) {
+                var sub_a: int = cpa - 65536;
+                ua = 55296 + .shr(sub_a, 10);
+                pend_a = 56320 + .bit_and(sub_a, 1023);
+            } else {
+                ua = cpa;
+            };
+        };
+
+        var[mut] ub: int = 0 - 1;
+        if (pend_b >= 0) {
+            ub = pend_b;
+            pend_b = 0 - 1;
+        } else if (ib < nb) {
+            var pb: int = decode_utf8_step([bor]bb, ib);
+            var cpb: int = .shr(pb, 4);
+            ib = ib + .bit_and(pb, 15);
+            if (cpb > 65535) {
+                var sub_b: int = cpb - 65536;
+                ub = 55296 + .shr(sub_b, 10);
+                pend_b = 56320 + .bit_and(sub_b, 1023);
+            } else {
+                ub = cpb;
+            };
+        };
+
+        if (ua < 0 and ub < 0) { return 0; };
+        if (ua < 0) { return 0 - 1; };
+        if (ub < 0) { return 1; };
+        if (ua < ub) { return 0 - 1; };
+        if (ua > ub) { return 1; };
+    };
+    return 0;
+};

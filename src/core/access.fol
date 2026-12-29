@@ -1,0 +1,238 @@
+// Pure zero-copy borrowed read accessors and structural document equality.
+
+fun[exp] kind_of(doc[bor]: Doc, id: int): int = {
+    if (id < 0 or id >= .len(doc.nodes)) { return none_id(); };
+    return doc.nodes[id].kind;
+};
+
+fun[exp] span_of(doc[bor]: Doc, id: int): Span = {
+    if (id < 0 or id >= .len(doc.spans)) { return span_empty(); };
+    return doc.spans[id];
+};
+
+fun[exp] len_of(doc[bor]: Doc, id: int): int = {
+    if (id < 0 or id >= .len(doc.nodes)) { return 0; };
+    var k: int = doc.nodes[id].kind;
+    if (k == KIND_ARRAY) { return .len(doc.nodes[id].items); };
+    if (k == KIND_OBJECT) { return .len(doc.nodes[id].pairs); };
+    if (k == KIND_STR) {
+        if (doc.nodes[id].is_raw_bytes) { return .len(doc.nodes[id].raw_bytes); };
+        return .len(doc.nodes[id].str_val);
+    };
+    return 0;
+};
+
+fun[exp] is_null(doc[bor]: Doc, id: int): bol = {
+    return kind_of(doc, id) == KIND_NULL;
+};
+
+fun[exp] get_key(doc[bor]: Doc, obj_id: int, key: str): int = {
+    if (obj_id < 0 or obj_id >= .len(doc.nodes)) { return none_id(); };
+    if (doc.nodes[obj_id].kind != KIND_OBJECT) { return none_id(); };
+    var n: int = .len(doc.nodes[obj_id].pairs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (doc.nodes[obj_id].pairs[i].key == key) {
+            return doc.nodes[obj_id].pairs[i].val;
+        };
+        i = i + 1;
+    };
+    return none_id();
+};
+
+fun[exp] has_key(doc[bor]: Doc, obj_id: int, key: str): bol = {
+    return get_key(doc, obj_id, key) >= 0;
+};
+
+fun[exp] keys_of(doc[bor]: Doc, obj_id: int): vec[str] = {
+    var[mut] out: vec[str] = {};
+    if (obj_id < 0 or obj_id >= .len(doc.nodes)) { return out; };
+    if (doc.nodes[obj_id].kind != KIND_OBJECT) { return out; };
+    var n: int = .len(doc.nodes[obj_id].pairs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        out.push(doc.nodes[obj_id].pairs[i].key);
+        i = i + 1;
+    };
+    return out;
+};
+
+fun[exp] key_span_of(doc[bor]: Doc, obj_id: int, key: str): opt[Span] = {
+    if (obj_id < 0 or obj_id >= .len(doc.nodes)) { return nil; };
+    if (doc.nodes[obj_id].kind != KIND_OBJECT) { return nil; };
+    var n: int = .len(doc.nodes[obj_id].pairs);
+    var[mut] i: int = 0;
+    while (i < n) {
+        if (doc.nodes[obj_id].pairs[i].key == key) {
+            return doc.nodes[obj_id].pairs[i].key_span;
+        };
+        i = i + 1;
+    };
+    return nil;
+};
+
+fun[exp] get_at(doc[bor]: Doc, arr_id: int, index: int): int = {
+    if (arr_id < 0 or arr_id >= .len(doc.nodes)) { return none_id(); };
+    if (doc.nodes[arr_id].kind != KIND_ARRAY) { return none_id(); };
+    if (index < 0 or index >= .len(doc.nodes[arr_id].items)) { return none_id(); };
+    return doc.nodes[arr_id].items[index];
+};
+
+fun[exp] as_bool(doc[bor]: Doc, id: int): opt[bol] = {
+    if (kind_of(doc, id) != KIND_BOOL) { return nil; };
+    return doc.nodes[id].bol_val;
+};
+
+fun[exp] as_int(doc[bor]: Doc, id: int): opt[int] = {
+    if (kind_of(doc, id) != KIND_INT) { return nil; };
+    return doc.nodes[id].int_val;
+};
+
+fun[exp] as_flt(doc[bor]: Doc, id: int): opt[flt] = {
+    if (kind_of(doc, id) != KIND_FLT) { return nil; };
+    return doc.nodes[id].flt_val;
+};
+
+fun[exp] as_number(doc[bor]: Doc, id: int): opt[flt] = {
+    var k: int = kind_of(doc, id);
+    if (k == KIND_FLT) { return doc.nodes[id].flt_val; };
+    if (k == KIND_INT) { return .int_to_flt(doc.nodes[id].int_val); };
+    return nil;
+};
+
+fun[exp] as_str(doc[bor]: Doc, id: int): opt[str] = {
+    if (kind_of(doc, id) != KIND_STR) { return nil; };
+    if (doc.nodes[id].is_raw_bytes) {
+        if (is_valid_utf8([bor]doc.nodes[id].raw_bytes)) {
+            return .str_from_bytes(doc.nodes[id].raw_bytes);
+        };
+        return nil;
+    };
+    return doc.nodes[id].str_val;
+};
+
+fun[exp] as_raw_bytes(doc[bor]: Doc, id: int): opt[vec[u8]] = {
+    if (kind_of(doc, id) != KIND_STR) { return nil; };
+    if (doc.nodes[id].is_raw_bytes) {
+        return doc.nodes[id].raw_bytes;
+    };
+    return .str_bytes(doc.nodes[id].str_val);
+};
+
+fun[exp] as_datetime(doc[bor]: Doc, id: int): opt[DateTime] = {
+    if (kind_of(doc, id) != KIND_DATETIME) { return nil; };
+    return doc.nodes[id].dt_val;
+};
+
+fun[exp] as_array(doc[bor]: Doc, id: int): opt[vec[int]] = {
+    if (kind_of(doc, id) != KIND_ARRAY) { return nil; };
+    return doc.nodes[id].items;
+};
+
+fun[exp] as_object(doc[bor]: Doc, id: int): opt[vec[Pair]] = {
+    if (kind_of(doc, id) != KIND_OBJECT) { return nil; };
+    return doc.nodes[id].pairs;
+};
+
+fun[exp] get_bool(doc[bor]: Doc, obj_id: int, key: str): opt[bol] = {
+    return as_bool(doc, get_key(doc, obj_id, key));
+};
+
+fun[exp] get_int(doc[bor]: Doc, obj_id: int, key: str): opt[int] = {
+    return as_int(doc, get_key(doc, obj_id, key));
+};
+
+fun[exp] get_flt(doc[bor]: Doc, obj_id: int, key: str): opt[flt] = {
+    return as_flt(doc, get_key(doc, obj_id, key));
+};
+
+fun[exp] get_number(doc[bor]: Doc, obj_id: int, key: str): opt[flt] = {
+    return as_number(doc, get_key(doc, obj_id, key));
+};
+
+fun[exp] get_str(doc[bor]: Doc, obj_id: int, key: str): opt[str] = {
+    return as_str(doc, get_key(doc, obj_id, key));
+};
+
+fun[exp] get_datetime(doc[bor]: Doc, obj_id: int, key: str): opt[DateTime] = {
+    return as_datetime(doc, get_key(doc, obj_id, key));
+};
+
+fun[exp] get_array(doc[bor]: Doc, obj_id: int, key: str): opt[vec[int]] = {
+    return as_array(doc, get_key(doc, obj_id, key));
+};
+
+fun[exp] get_object(doc[bor]: Doc, obj_id: int, key: str): opt[vec[Pair]] = {
+    return as_object(doc, get_key(doc, obj_id, key));
+};
+
+// Structural equality between two document subtrees, order-independent on object keys.
+fun[exp] doc_eq(a[bor]: Doc, aid: int, b[bor]: Doc, bid: int): bol = {
+    if (aid < 0 or aid >= .len(a.nodes) or bid < 0 or bid >= .len(b.nodes)) {
+        return false;
+    };
+    var ka: int = a.nodes[aid].kind;
+    var kb: int = b.nodes[bid].kind;
+    if (ka != kb) { return false; };
+    when(ka) {
+        case(KIND_NULL) { return true; }
+        case(KIND_BOOL) { return a.nodes[aid].bol_val == b.nodes[bid].bol_val; }
+        case(KIND_INT) { return a.nodes[aid].int_val == b.nodes[bid].int_val; }
+        case(KIND_FLT) {
+            var fa: flt = a.nodes[aid].flt_val;
+            var fb: flt = b.nodes[bid].flt_val;
+            if (.is_nan(fa) and .is_nan(fb)) { return true; };
+            return fa == fb;
+        }
+        case(KIND_STR) {
+            if (not a.nodes[aid].is_raw_bytes and not b.nodes[bid].is_raw_bytes) {
+                return a.nodes[aid].str_val == b.nodes[bid].str_val;
+            };
+            var[mut] ba: vec[u8] = {};
+            if (a.nodes[aid].is_raw_bytes) {
+                ba = a.nodes[aid].raw_bytes;
+            } else {
+                ba = .str_bytes(a.nodes[aid].str_val);
+            };
+            var[mut] bb: vec[u8] = {};
+            if (b.nodes[bid].is_raw_bytes) {
+                bb = b.nodes[bid].raw_bytes;
+            } else {
+                bb = .str_bytes(b.nodes[bid].str_val);
+            };
+            return bytes_eq([bor]ba, [bor]bb);
+        }
+        case(KIND_DATETIME) {
+            return datetime_eq([bor]a.nodes[aid].dt_val, [bor]b.nodes[bid].dt_val);
+        }
+        case(KIND_ARRAY) {
+            var na: int = .len(a.nodes[aid].items);
+            if (na != .len(b.nodes[bid].items)) { return false; };
+            var[mut] i: int = 0;
+            while (i < na) {
+                if (not doc_eq(a, a.nodes[aid].items[i], b, b.nodes[bid].items[i])) {
+                    return false;
+                };
+                i = i + 1;
+            };
+            return true;
+        }
+        case(KIND_OBJECT) {
+            var na: int = .len(a.nodes[aid].pairs);
+            if (na != .len(b.nodes[bid].pairs)) { return false; };
+            var[mut] i: int = 0;
+            while (i < na) {
+                var k: str = a.nodes[aid].pairs[i].key;
+                var bv: int = get_key(b, bid, k);
+                if (bv < 0) { return false; };
+                if (not doc_eq(a, a.nodes[aid].pairs[i].val, b, bv)) {
+                    return false;
+                };
+                i = i + 1;
+            };
+            return true;
+        }
+        * { return false; }
+    };
+    return false;
+};

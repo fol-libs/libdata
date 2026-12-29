@@ -1,0 +1,159 @@
+// Resource budgets and DoS limit enforcement.
+
+con[exp] NODE_BYTES: int = 32;
+
+typ[exp] Limits: rec = {
+    max_depth: int,
+    max_bytes: int,
+    max_nodes: int,
+    max_keys_per_object: int,
+    max_encoded_bytes: int,
+    max_alias_expansions: int,
+    max_alias_ratio: int,
+    track_spans: bol,
+};
+
+fun[exp] limits_default(): Limits = {
+    return {
+        max_depth = 128,
+        max_bytes = 16777216,
+        max_nodes = 500000,
+        max_keys_per_object = 65536,
+        max_encoded_bytes = 67108864,
+        max_alias_expansions = 1000,
+        max_alias_ratio = 100,
+        track_spans = true,
+    };
+};
+
+fun[exp] limits_strict(): Limits = {
+    return {
+        max_depth = 64,
+        max_bytes = 1048576,
+        max_nodes = 65536,
+        max_keys_per_object = 4096,
+        max_encoded_bytes = 4194304,
+        max_alias_expansions = 128,
+        max_alias_ratio = 20,
+        track_spans = true,
+    };
+};
+
+fun[exp] limits_luna(): Limits = {
+    return {
+        max_depth = 512,
+        max_bytes = 67108864,
+        max_nodes = 1000000,
+        max_keys_per_object = 262144,
+        max_encoded_bytes = 67108864,
+        max_alias_expansions = 1000,
+        max_alias_ratio = 100,
+        track_spans = false,
+    };
+};
+
+typ[exp] Budget: rec = {
+    limits: Limits,
+    nodes: int,
+    bytes: int,
+    alias_expansions: int,
+    alias_bytes: int,
+    input_bytes: int,
+};
+
+fun[exp] budget_new(limits: Limits, input_bytes: int): Budget = {
+    return {
+        limits = limits,
+        nodes = 0,
+        bytes = 0,
+        alias_expansions = 0,
+        alias_bytes = 0,
+        input_bytes = input_bytes,
+    };
+};
+
+pro[exp] charge_bytes(budget[mut, bor]: Budget, sp: Span, path: str, amount: int): non / DataError = {
+    budget.bytes = budget.bytes + amount;
+    if (budget.bytes > budget.limits.max_bytes) {
+        report make_error(
+            ErrorKind::LimitBytes,
+            sp,
+            path,
+            "input exceeds maximum byte limit of " + std::fmt::int_to_str(budget.limits.max_bytes),
+        );
+    };
+    return;
+};
+
+pro[exp] charge_node(budget[mut, bor]: Budget, sp: Span, path: str, extra_bytes: int): non / DataError = {
+    budget.nodes = budget.nodes + 1;
+    if (budget.nodes > budget.limits.max_nodes) {
+        report make_error(
+            ErrorKind::LimitNodes,
+            sp,
+            path,
+            "document exceeds maximum node limit of " + std::fmt::int_to_str(budget.limits.max_nodes),
+        );
+    };
+    charge_bytes(budget, sp, path, NODE_BYTES + extra_bytes) || report;
+    return;
+};
+
+fun[exp] check_depth(limits[bor]: Limits, sp: Span, path: str, depth: int): non / DataError = {
+    if (depth >= limits.max_depth) {
+        report make_error(
+            ErrorKind::LimitDepth,
+            sp,
+            path,
+            "nesting exceeds maximum depth of " + std::fmt::int_to_str(limits.max_depth),
+        );
+    };
+    return;
+};
+
+fun[exp] check_encoded(limits[bor]: Limits, sp: Span, path: str, size: int): non / DataError = {
+    if (size > limits.max_encoded_bytes) {
+        report make_error(
+            ErrorKind::LimitBytes,
+            sp,
+            path,
+            "encoded output exceeds maximum byte limit of " + std::fmt::int_to_str(limits.max_encoded_bytes),
+        );
+    };
+    return;
+};
+
+fun[exp] check_keys(limits[bor]: Limits, sp: Span, path: str, count: int): non / DataError = {
+    if (count > limits.max_keys_per_object) {
+        report make_error(
+            ErrorKind::LimitKeys,
+            sp,
+            path,
+            "object exceeds maximum key limit of " + std::fmt::int_to_str(limits.max_keys_per_object),
+        );
+    };
+    return;
+};
+
+pro[exp] charge_alias(budget[mut, bor]: Budget, sp: Span, path: str, extra_bytes: int): non / DataError = {
+    budget.alias_expansions = budget.alias_expansions + 1;
+    if (budget.alias_expansions > budget.limits.max_alias_expansions) {
+        report make_error(
+            ErrorKind::LimitAlias,
+            sp,
+            path,
+            "alias expansion exceeds maximum node limit of " + std::fmt::int_to_str(budget.limits.max_alias_expansions),
+        );
+    };
+    budget.alias_bytes = budget.alias_bytes + NODE_BYTES + extra_bytes;
+    var cap: int = .max(4096, budget.input_bytes * budget.limits.max_alias_ratio);
+    if (budget.alias_bytes > cap) {
+        report make_error(
+            ErrorKind::LimitAlias,
+            sp,
+            path,
+            "alias expansion exceeds maximum ratio limit",
+        );
+    };
+    return;
+};

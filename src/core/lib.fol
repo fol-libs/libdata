@@ -1,0 +1,190 @@
+// Core types, value kinds, source spans, diagnostics, and datetime structures.
+
+use std: pkg = {"std"};
+
+con[exp] KIND_NULL: int = 0;
+con[exp] KIND_BOOL: int = 1;
+con[exp] KIND_INT: int = 2;
+con[exp] KIND_FLT: int = 3;
+con[exp] KIND_STR: int = 4;
+con[exp] KIND_DATETIME: int = 5;
+con[exp] KIND_ARRAY: int = 6;
+con[exp] KIND_OBJECT: int = 7;
+
+fun[exp] none_id(): int = {
+    return 0 - 1;
+};
+
+typ[exp] Format: ent = {
+    con Json;
+    con Jsonc;
+    con Json5;
+    con Toml;
+    con Yaml;
+    con Ini;
+    con Csv;
+    con Tsv;
+};
+
+typ[exp] DupKeyPolicy: ent = {
+    con Reject;
+    con LastWins;
+    con FirstWins;
+    con CollectArray;
+};
+
+// Source location with 0-based byte offsets and 1-based line and column.
+typ[exp] Span: rec = {
+    start: int,
+    end: int,
+    line: int,
+    col: int,
+};
+
+fun[exp] span_empty(): Span = {
+    return { start = 0, end = 0, line = 0, col = 0 };
+};
+
+fun[exp] span_make(start: int, end: int, line: int, col: int): Span = {
+    return { start = start, end = end, line = line, col = col };
+};
+
+fun[exp] span_merge(a: Span, b: Span): Span = {
+    if (a.start == 0 and a.end == 0 and a.line == 0 and a.col == 0) {
+        return b;
+    };
+    if (b.start == 0 and b.end == 0 and b.line == 0 and b.col == 0) {
+        return a;
+    };
+    var s: int = .min(a.start, b.start);
+    var e: int = .max(a.end, b.end);
+    if (a.start <= b.start) {
+        return { start = s, end = e, line = a.line, col = a.col };
+    };
+    return { start = s, end = e, line = b.line, col = b.col };
+};
+
+typ[exp] ErrorKind: ent = {
+    con Syntax;
+    con UnexpectedEof;
+    con InvalidEscape;
+    con InvalidUnicode;
+    con InvalidUtf8;
+    con InvalidNumber;
+    con InvalidDateTime;
+    con DuplicateKey;
+    con TypeMismatch;
+    con KeyNotFound;
+    con IndexOutOfBounds;
+    con LimitDepth;
+    con LimitBytes;
+    con LimitNodes;
+    con LimitKeys;
+    con LimitAlias;
+    con CyclicAlias;
+    con UnsupportedInFormat;
+    con PatchTestFailed;
+    con InvalidPointer;
+    con InvalidPath;
+};
+
+typ[exp] DataError: rec = {
+    kind: ErrorKind,
+    span: Span,
+    path: str,
+    message: str,
+};
+
+fun[exp] make_error(kind: ErrorKind, span: Span, path: str, message: str): DataError = {
+    return { kind = kind, span = span, path = path, message = message };
+};
+
+fun[exp] error_kind_name(k: ErrorKind): str = {
+    when(k) {
+        is(ErrorKind::Syntax) { return "syntax"; }
+        is(ErrorKind::UnexpectedEof) { return "unexpected_eof"; }
+        is(ErrorKind::InvalidEscape) { return "invalid_escape"; }
+        is(ErrorKind::InvalidUnicode) { return "invalid_unicode"; }
+        is(ErrorKind::InvalidUtf8) { return "invalid_utf8"; }
+        is(ErrorKind::InvalidNumber) { return "invalid_number"; }
+        is(ErrorKind::InvalidDateTime) { return "invalid_datetime"; }
+        is(ErrorKind::DuplicateKey) { return "duplicate_key"; }
+        is(ErrorKind::TypeMismatch) { return "type_mismatch"; }
+        is(ErrorKind::KeyNotFound) { return "key_not_found"; }
+        is(ErrorKind::IndexOutOfBounds) { return "index_out_of_bounds"; }
+        is(ErrorKind::LimitDepth) { return "limit_depth"; }
+        is(ErrorKind::LimitBytes) { return "limit_bytes"; }
+        is(ErrorKind::LimitNodes) { return "limit_nodes"; }
+        is(ErrorKind::LimitKeys) { return "limit_keys"; }
+        is(ErrorKind::LimitAlias) { return "limit_alias"; }
+        is(ErrorKind::CyclicAlias) { return "cyclic_alias"; }
+        is(ErrorKind::UnsupportedInFormat) { return "unsupported_in_format"; }
+        is(ErrorKind::PatchTestFailed) { return "patch_test_failed"; }
+        is(ErrorKind::InvalidPointer) { return "invalid_pointer"; }
+        is(ErrorKind::InvalidPath) { return "invalid_path"; }
+        * { return "error"; }
+    };
+    return "error";
+};
+
+fun[exp] format_error(err[bor]: DataError): str = {
+    var[mut] out: str = "";
+    if (err.span.line > 0) {
+        out = std::fmt::int_to_str(err.span.line) + ":" + std::fmt::int_to_str(err.span.col) + ": ";
+    };
+    out = out + "[" + error_kind_name(err.kind) + "] ";
+    if (.len(err.path) > 0) {
+        out = out + err.path + ": ";
+    };
+    return out + err.message;
+};
+
+fun[exp] kind_name(k: int): str = {
+    when(k) {
+        case(KIND_NULL) { return "null"; }
+        case(KIND_BOOL) { return "bool"; }
+        case(KIND_INT) { return "int"; }
+        case(KIND_FLT) { return "float"; }
+        case(KIND_STR) { return "string"; }
+        case(KIND_DATETIME) { return "datetime"; }
+        case(KIND_ARRAY) { return "array"; }
+        case(KIND_OBJECT) { return "object"; }
+        * { return "unknown"; }
+    };
+    return "unknown";
+};
+
+typ[exp] DateTimeKind: ent = {
+    con OffsetDateTime;
+    con LocalDateTime;
+    con LocalDate;
+    con LocalTime;
+};
+
+typ[exp] DateTime: rec = {
+    kind: DateTimeKind,
+    year: int,
+    month: int,
+    day: int,
+    hour: int,
+    minute: int,
+    second: int,
+    nanosecond: int,
+    has_offset: bol,
+    offset_minutes: int,
+};
+
+fun[exp] datetime_empty(): DateTime = {
+    return {
+        kind = DateTimeKind::LocalDate,
+        year = 0,
+        month = 0,
+        day = 0,
+        hour = 0,
+        minute = 0,
+        second = 0,
+        nanosecond = 0,
+        has_offset = false,
+        offset_minutes = 0,
+    };
+};

@@ -1,0 +1,54 @@
+// Formal arithmetic invariants verified statically by `fol code check`.
+
+fun[exp] min_int(a: int, b: int): int = {
+    if (a <= b) { return a; };
+    return b;
+};
+
+fun[exp] max_int(a: int, b: int): int = {
+    if (a >= b) { return a; };
+    return b;
+};
+
+fun[exp] span_valid(start: int, end: int, src_len: int): bol = {
+    return 0 <= start and start <= end and end <= src_len;
+};
+
+thm[exp] span_len_nonneg(start, end, src_len: int):
+span_valid(start, end, src_len) -> end - start >= 0 = prf {
+    unf span_valid;
+    lia;
+};
+
+thm[exp] span_merge_preserves_bounds(s1, e1, s2, e2, n: int):
+span_valid(s1, e1, n) and span_valid(s2, e2, n) ->
+0 <= min_int(s1, s2) and min_int(s1, s2) <= max_int(e1, e2) and max_int(e1, e2) <= n = prf {
+    unf span_valid, min_int, max_int;
+    lia;
+};
+
+fun[exp] node_id_valid(id: int, count: int): bol = {
+    return id >= 0 and id < count;
+};
+
+thm[exp] push_yields_valid_id(count, next_count: int):
+count >= 0 and next_count == count + 1 -> node_id_valid(count, next_count) = prf {
+    unf node_id_valid;
+    lia;
+};
+
+fun[exp] decode_surrogate_cp(hi: int, lo: int): int = {
+    return 65536 + (hi - 55296) * 1024 + (lo - 56320);
+};
+
+thm[exp] surrogate_cp_in_supplementary_range(hi, lo: int):
+55296 <= hi and hi <= 56319 and 56320 <= lo and lo <= 57343 ->
+65536 <= decode_surrogate_cp(hi, lo) and decode_surrogate_cp(hi, lo) <= 1114111 = prf {
+    unf decode_surrogate_cp;
+    lia;
+};
+
+thm[exp] depth_step_bounded(depth, max_depth: int):
+0 <= depth and depth < max_depth -> depth + 1 <= max_depth = prf {
+    lia;
+};

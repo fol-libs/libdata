@@ -1,0 +1,263 @@
+// RFC 3339 and TOML 1.0 DateTime validation, parsing, formatting, and equality.
+
+fun[exp] is_leap_year(year: int): bol = {
+    return (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0);
+};
+
+fun[exp] days_in_month(year: int, month: int): int = {
+    when(month) {
+        case(1) { return 31; }
+        case(2) {
+            if (is_leap_year(year)) { return 29; };
+            return 28;
+        }
+        case(3) { return 31; }
+        case(4) { return 30; }
+        case(5) { return 31; }
+        case(6) { return 30; }
+        case(7) { return 31; }
+        case(8) { return 31; }
+        case(9) { return 30; }
+        case(10) { return 31; }
+        case(11) { return 30; }
+        case(12) { return 31; }
+        * { return 0; }
+    };
+    return 0;
+};
+
+fun date_parts_valid(year: int, month: int, day: int): bol = {
+    if (year < 0 or year > 9999) { return false; };
+    if (month < 1 or month > 12) { return false; };
+    var max_day: int = days_in_month(year, month);
+    return day >= 1 and day <= max_day;
+};
+
+fun time_parts_valid(hour: int, minute: int, second: int, nanosecond: int): bol = {
+    if (hour < 0 or hour > 23) { return false; };
+    if (minute < 0 or minute > 59) { return false; };
+    if (second < 0 or second > 60) { return false; };
+    return nanosecond >= 0 and nanosecond <= 999999999;
+};
+
+fun[exp] datetime_validate(dt[bor]: DateTime): bol = {
+    when(dt.kind) {
+        is(DateTimeKind::OffsetDateTime) {
+            if (not dt.has_offset) { return false; };
+            if (dt.offset_minutes < 0 - 1439 or dt.offset_minutes > 1439) { return false; };
+            return date_parts_valid(dt.year, dt.month, dt.day) and
+            time_parts_valid(dt.hour, dt.minute, dt.second, dt.nanosecond);
+        }
+        is(DateTimeKind::LocalDateTime) {
+            if (dt.has_offset) { return false; };
+            return date_parts_valid(dt.year, dt.month, dt.day) and
+            time_parts_valid(dt.hour, dt.minute, dt.second, dt.nanosecond);
+        }
+        is(DateTimeKind::LocalDate) {
+            if (dt.has_offset) { return false; };
+            return date_parts_valid(dt.year, dt.month, dt.day);
+        }
+        is(DateTimeKind::LocalTime) {
+            if (dt.has_offset) { return false; };
+            return time_parts_valid(dt.hour, dt.minute, dt.second, dt.nanosecond);
+        }
+        * { return false; }
+    };
+    return false;
+};
+
+fun parse_dec_digits(b[bor]: vec[u8], start: int, count: int): int = {
+    if (count <= 0 or start < 0 or start + count > .len(b)) { return 0 - 1; };
+    var[mut] acc: int = 0;
+    var[mut] i: int = 0;
+    while (i < count) {
+        var c: int = u8_to_int(b[start + i]);
+        if (c < 48 or c > 57) { return 0 - 1; };
+        acc = acc * 10 + (c - 48);
+        i = i + 1;
+    };
+    return acc;
+};
+
+typ ParsedTime: rec = {
+    ok: bol,
+    next_pos: int,
+    hour: int,
+    minute: int,
+    second: int,
+    nanosecond: int,
+};
+
+// Parse HH:MM:SS[.frac] starting at pos.
+fun parse_time_part(b[bor]: vec[u8], pos: int): ParsedTime = {
+    var bad: ParsedTime = { ok = false, next_pos = 0 - 1, hour = 0, minute = 0, second = 0, nanosecond = 0 };
+    var n: int = .len(b);
+    if (pos + 8 > n) { return bad; };
+    if (u8_to_int(b[pos + 2]) != 58 or u8_to_int(b[pos + 5]) != 58) { return bad; };
+    var hh: int = parse_dec_digits(b, pos, 2);
+    var mm: int = parse_dec_digits(b, pos + 3, 2);
+    var ss: int = parse_dec_digits(b, pos + 6, 2);
+    if (hh < 0 or mm < 0 or ss < 0) { return bad; };
+    var[mut] cur: int = pos + 8;
+    var[mut] ns: int = 0;
+    if (cur < n and u8_to_int(b[cur]) == 46) {
+        cur = cur + 1;
+        var start_f: int = cur;
+        var[mut] mult: int = 100000000;
+        while (cur < n) {
+            var c: int = u8_to_int(b[cur]);
+            if (c < 48 or c > 57) { break; };
+            if (mult > 0) {
+                ns = ns + (c - 48) * mult;
+                mult = mult / 10;
+            };
+            cur = cur + 1;
+        };
+        if (cur == start_f) { return bad; };
+    };
+    if (not time_parts_valid(hh, mm, ss, ns)) { return bad; };
+    return { ok = true, next_pos = cur, hour = hh, minute = mm, second = ss, nanosecond = ns };
+};
+
+fun[exp] datetime_parse(s: str): DateTime / DataError = {
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    var sp: Span = span_make(0, n, 1, 1);
+    var[mut] dt: DateTime = datetime_empty();
+
+    // LocalTime: HH:MM:SS[.frac]
+    if (n >= 8 and u8_to_int(b[2]) == 58) {
+        var pt: ParsedTime = parse_time_part([bor]b, 0);
+        if (not pt.ok or pt.next_pos != n) {
+            report make_error(ErrorKind::InvalidDateTime, sp, "", "invalid RFC 3339 local time: " + s);
+        };
+        dt.kind = DateTimeKind::LocalTime;
+        dt.hour = pt.hour;
+        dt.minute = pt.minute;
+        dt.second = pt.second;
+        dt.nanosecond = pt.nanosecond;
+        return dt;
+    };
+
+    // Date prefix: YYYY-MM-DD
+    if (n < 10 or u8_to_int(b[4]) != 45 or u8_to_int(b[7]) != 45) {
+        report make_error(ErrorKind::InvalidDateTime, sp, "", "invalid RFC 3339 datetime: " + s);
+    };
+    var yr: int = parse_dec_digits([bor]b, 0, 4);
+    var mo: int = parse_dec_digits([bor]b, 5, 2);
+    var dy: int = parse_dec_digits([bor]b, 8, 2);
+    if (not date_parts_valid(yr, mo, dy)) {
+        report make_error(ErrorKind::InvalidDateTime, sp, "", "invalid calendar date: " + s);
+    };
+    dt.year = yr;
+    dt.month = mo;
+    dt.day = dy;
+    if (n == 10) {
+        dt.kind = DateTimeKind::LocalDate;
+        return dt;
+    };
+
+    // DateTime separator: T, t, or space.
+    var sep: int = u8_to_int(b[10]);
+    if (sep != 84 and sep != 116 and sep != 32) {
+        report make_error(ErrorKind::InvalidDateTime, sp, "", "invalid datetime separator: " + s);
+    };
+    var pt2: ParsedTime = parse_time_part([bor]b, 11);
+    if (not pt2.ok) {
+        report make_error(ErrorKind::InvalidDateTime, sp, "", "invalid datetime time component: " + s);
+    };
+    dt.hour = pt2.hour;
+    dt.minute = pt2.minute;
+    dt.second = pt2.second;
+    dt.nanosecond = pt2.nanosecond;
+    var cur: int = pt2.next_pos;
+    if (cur == n) {
+        dt.kind = DateTimeKind::LocalDateTime;
+        return dt;
+    };
+
+    // Timezone offset: Z, z, +HH:MM, or -HH:MM.
+    var tz: int = u8_to_int(b[cur]);
+    if ((tz == 90 or tz == 122) and cur + 1 == n) {
+        dt.kind = DateTimeKind::OffsetDateTime;
+        dt.has_offset = true;
+        dt.offset_minutes = 0;
+        return dt;
+    };
+    if ((tz == 43 or tz == 45) and cur + 6 == n and u8_to_int(b[cur + 3]) == 58) {
+        var oh: int = parse_dec_digits([bor]b, cur + 1, 2);
+        var om: int = parse_dec_digits([bor]b, cur + 4, 2);
+        if (oh < 0 or oh > 23 or om < 0 or om > 59) {
+            report make_error(ErrorKind::InvalidDateTime, sp, "", "invalid timezone offset: " + s);
+        };
+        var total: int = oh * 60 + om;
+        if (tz == 45) { total = 0 - total; };
+        dt.kind = DateTimeKind::OffsetDateTime;
+        dt.has_offset = true;
+        dt.offset_minutes = total;
+        return dt;
+    };
+    report make_error(ErrorKind::InvalidDateTime, sp, "", "invalid datetime suffix: " + s);
+};
+
+fun pad_dec(v: int, width: int): str = {
+    var[mut] s: str = std::fmt::int_to_str(v);
+    while (.len(s) < width) {
+        s = "0" + s;
+    };
+    return s;
+};
+
+fun fmt_time_part(dt[bor]: DateTime): str = {
+    var[mut] out: str = pad_dec(dt.hour, 2) + ":" + pad_dec(dt.minute, 2) + ":" + pad_dec(dt.second, 2);
+    if (dt.nanosecond > 0) {
+        var frac: str = pad_dec(dt.nanosecond, 9);
+        var[mut] end_i: int = 9;
+        while (end_i > 1 and std::strn::byte_at(frac, end_i - 1) == 48) {
+            end_i = end_i - 1;
+        };
+        out = out + "." + std::strn::sub(frac, 0, end_i);
+    };
+    return out;
+};
+
+fun[exp] datetime_format(dt[bor]: DateTime): str = {
+    var date_s: str = pad_dec(dt.year, 4) + "-" + pad_dec(dt.month, 2) + "-" + pad_dec(dt.day, 2);
+    when(dt.kind) {
+        is(DateTimeKind::LocalDate) { return date_s; }
+        is(DateTimeKind::LocalTime) { return fmt_time_part(dt); }
+        is(DateTimeKind::LocalDateTime) { return date_s + "T" + fmt_time_part(dt); }
+        is(DateTimeKind::OffsetDateTime) {
+            var base: str = date_s + "T" + fmt_time_part(dt);
+            if (dt.offset_minutes == 0) { return base + "Z"; };
+            var[mut] sign: str = "+";
+            var[mut] abs_m: int = dt.offset_minutes;
+            if (abs_m < 0) {
+                sign = "-";
+                abs_m = 0 - abs_m;
+            };
+            return base + sign + pad_dec(abs_m / 60, 2) + ":" + pad_dec(abs_m % 60, 2);
+        }
+        * { return date_s; }
+    };
+    return date_s;
+};
+
+fun datetime_kind_tag(k: DateTimeKind): int = {
+    when(k) {
+        is(DateTimeKind::OffsetDateTime) { return 0; }
+        is(DateTimeKind::LocalDateTime) { return 1; }
+        is(DateTimeKind::LocalDate) { return 2; }
+        is(DateTimeKind::LocalTime) { return 3; }
+        * { return 0 - 1; }
+    };
+    return 0 - 1;
+};
+
+fun[exp] datetime_eq(a[bor]: DateTime, b[bor]: DateTime): bol = {
+    if (datetime_kind_tag(a.kind) != datetime_kind_tag(b.kind)) { return false; };
+    return a.year == b.year and a.month == b.month and a.day == b.day and
+    a.hour == b.hour and a.minute == b.minute and a.second == b.second and
+    a.nanosecond == b.nanosecond and a.has_offset == b.has_offset and
+    a.offset_minutes == b.offset_minutes;
+};

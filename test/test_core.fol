@@ -1,0 +1,399 @@
+// Unit tests for libdata::core arena, spans, accessors, UTF-8, numbers, datetime, and canonical codec.
+
+pro expect_core(label: str, ok: bol): int = {
+    if (ok) {
+        std::io::echo_str("ok   " + label);
+        return 0;
+    };
+    std::io::echo_str("FAIL " + label);
+    return 1;
+};
+
+fun check_flt_roundtrip(f: flt): bol = {
+    var s: str = libdata::core::fmt_float_text(f);
+    var parsed: flt = .parse_flt(s, libdata::core::canonical_nan());
+    return .flt_bits(parsed) == .flt_bits(f);
+};
+
+pro test_core_arena_and_accessors(): int = {
+    var[mut] bad: int = 0;
+    var[mut] doc: libdata::core::Doc = libdata::core::doc_new();
+    var sp0: libdata::core::Span = libdata::core::span_make(0, 4, 1, 1);
+    var sp1: libdata::core::Span = libdata::core::span_make(6, 10, 1, 7);
+    var ksp_a: libdata::core::Span = libdata::core::span_make(1, 4, 1, 2);
+    var ksp_b: libdata::core::Span = libdata::core::span_make(12, 15, 2, 3);
+
+    var n_null: int = libdata::core::add_null([mut, bor]doc, sp0);
+    var n_bool: int = libdata::core::add_bool([mut, bor]doc, true, sp1);
+    var n_int: int = libdata::core::add_int([mut, bor]doc, 42, sp1);
+    var n_flt: int = libdata::core::add_flt([mut, bor]doc, 3.5, sp1);
+    var n_str: int = libdata::core::add_str([mut, bor]doc, "hello", sp1);
+    var n_arr: int = libdata::core::add_array([mut, bor]doc, {}, sp0);
+    var n_obj: int = libdata::core::add_object([mut, bor]doc, {}, sp0);
+
+    libdata::core::array_push([mut, bor]doc, n_arr, n_int) || on(_e) { bad = bad + 1; };
+    libdata::core::array_push([mut, bor]doc, n_arr, n_str) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]doc, n_obj, "flag", ksp_a, n_bool) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]doc, n_obj, "num", ksp_b, n_int) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]doc, n_obj, "flt", ksp_b, n_flt) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]doc, n_obj, "arr", ksp_a, n_arr) || on(_e) { bad = bad + 1; };
+    doc.root = n_obj;
+
+    bad = bad + expect_core("core: is_null", libdata::core::is_null([bor]doc, n_null));
+    bad = bad + expect_core("core: kind_of invalid", libdata::core::kind_of([bor]doc, 999) == libdata::core::none_id());
+    bad = bad + expect_core("core: span_of valid", libdata::core::span_of([bor]doc, n_bool).start == 6);
+    bad = bad + expect_core("core: span_of invalid", libdata::core::span_of([bor]doc, 999).end == 0);
+    bad = bad + expect_core("core: len_of arr", libdata::core::len_of([bor]doc, n_arr) == 2);
+    bad = bad + expect_core("core: len_of obj", libdata::core::len_of([bor]doc, n_obj) == 4);
+    bad = bad + expect_core("core: len_of str", libdata::core::len_of([bor]doc, n_str) == 5);
+
+    var[mut] got_bool: bol = false;
+    when(libdata::core::get_bool([bor]doc, n_obj, "flag")) { on(v) { got_bool = v; } * {} };
+    bad = bad + expect_core("core: get_bool", got_bool);
+
+    var[mut] strict_flt_on_int: bol = false;
+    when(libdata::core::as_flt([bor]doc, n_int)) { on(_v) { strict_flt_on_int = true; } * {} };
+    bad = bad + expect_core("core: as_flt rejects KIND_INT", not strict_flt_on_int);
+
+    var[mut] widened_num: flt = 0.0;
+    when(libdata::core::as_number([bor]doc, n_int)) { on(v) { widened_num = v; } * {} };
+    bad = bad + expect_core("core: as_number widens KIND_INT", widened_num == 42.0);
+
+    var[mut] got_ksp: libdata::core::Span = libdata::core::span_empty();
+    when(libdata::core::key_span_of([bor]doc, n_obj, "num")) { on(sp) { got_ksp = sp; } * {} };
+    bad = bad + expect_core("core: key_span_of preserved", got_ksp.line == 2 and got_ksp.col == 3);
+
+    // Update existing key with new key_span and verify in-place replacement.
+    var ksp_upd: libdata::core::Span = libdata::core::span_make(20, 23, 5, 1);
+    var n_int2: int = libdata::core::add_int([mut, bor]doc, 99, sp1);
+    libdata::core::object_set([mut, bor]doc, n_obj, "num", ksp_upd, n_int2) || on(_e) { bad = bad + 1; };
+    var[mut] upd_val: int = 0;
+    when(libdata::core::get_int([bor]doc, n_obj, "num")) { on(v) { upd_val = v; } * {} };
+    var[mut] upd_ksp_line: int = 0;
+    when(libdata::core::key_span_of([bor]doc, n_obj, "num")) { on(sp) { upd_ksp_line = sp.line; } * {} };
+    bad = bad + expect_core("core: object_set update preserves key_span", upd_val == 99 and upd_ksp_line == 5);
+
+    // Clone subtree preserves spans and key_spans.
+    var[mut] cloned: libdata::core::Doc = libdata::core::doc_new();
+    cloned.root = libdata::core::clone_subtree([mut, bor]cloned, [bor]doc, doc.root);
+    bad = bad + expect_core("core: clone_subtree doc_eq", libdata::core::doc_eq([bor]doc, doc.root, [bor]cloned, cloned.root));
+    var[mut] cloned_ksp_line: int = 0;
+    when(libdata::core::key_span_of([bor]cloned, cloned.root, "num")) { on(sp) { cloned_ksp_line = sp.line; } * {} };
+    bad = bad + expect_core("core: clone_subtree preserves key_span", cloned_ksp_line == 5);
+
+    // Budgeted clone preserves source span when as_alias=false and sp_override is empty.
+    var[mut] bcloned: libdata::core::Doc = libdata::core::doc_new();
+    var[mut] cbud: libdata::core::Budget = libdata::core::budget_new(libdata::core::limits_default(), 64);
+    var bc_id: int = libdata::core::clone_subtree_budgeted(
+        [mut, bor]bcloned,
+        [bor]doc,
+        n_bool,
+        0,
+        false,
+        [mut, bor]cbud,
+        libdata::core::span_empty(),
+        "",
+    ) || on(_e) { return bad + 1; };
+    bad = bad + expect_core("core: clone_subtree_budgeted preserves source span", libdata::core::span_of([bor]bcloned, bc_id).start == 6);
+
+    // Untracked spans mode leaves doc.spans empty and span_of safe.
+    var[mut] untracked: libdata::core::Doc = libdata::core::doc_new();
+    var uid: int = libdata::core::push_int([mut, bor]untracked, 7, sp1, false);
+    bad = bad + expect_core(
+        "core: track_spans=false leaves spans empty",
+        .len(untracked.spans) == 0 and libdata::core::span_of([bor]untracked, uid).line == 0,
+    );
+
+    // Empty array vs empty object remain distinct.
+    var[mut] d_arr: libdata::core::Doc = libdata::core::doc_new();
+    d_arr.root = libdata::core::add_array([mut, bor]d_arr, {}, sp0);
+    var[mut] d_obj: libdata::core::Doc = libdata::core::doc_new();
+    d_obj.root = libdata::core::add_object([mut, bor]d_obj, {}, sp0);
+    bad = bad + expect_core("core: empty [] != empty {}", not libdata::core::doc_eq([bor]d_arr, d_arr.root, [bor]d_obj, d_obj.root));
+
+    // object_remove deletes key cleanly.
+    var removed: bol = libdata::core::object_remove([mut, bor]doc, n_obj, "flag") || on(_e) { return bad + 1; };
+    bad = bad + expect_core("core: object_remove", removed and not libdata::core::has_key([bor]doc, n_obj, "flag"));
+
+    // span_merge covers both spans.
+    var merged: libdata::core::Span = libdata::core::span_merge(sp0, sp1);
+    bad = bad + expect_core("core: span_merge", merged.start == 0 and merged.end == 10 and merged.line == 1);
+
+    return bad;
+};
+
+pro test_core_utf8_and_surrogates(): int = {
+    var[mut] bad: int = 0;
+
+    // Valid UTF-8 including multi-byte emoji.
+    var ok_b: vec[u8] = .str_bytes("hello \u00e9 \U0001F600");
+    bad = bad + expect_core("core: valid UTF-8 accepted", libdata::core::is_valid_utf8([bor]ok_b));
+
+    // Overlong encoding of '/' (C0 AF).
+    var[mut] overlong: vec[u8] = {};
+    overlong.push(libdata::core::to_u8(97));
+    overlong.push(libdata::core::to_u8(192));
+    overlong.push(libdata::core::to_u8(175));
+    var[mut] overlong_err: bol = false;
+    libdata::core::validate_utf8([bor]overlong) || on(e) {
+        when(e.kind) { is(libdata::core::ErrorKind::InvalidUtf8) { overlong_err = e.span.start == 1; } * {} };
+    };
+    bad = bad + expect_core("core: overlong UTF-8 rejected at offset 1", overlong_err);
+
+    // CESU-8 encoded surrogate U+D800 (ED A0 80).
+    var[mut] cesu8: vec[u8] = {};
+    cesu8.push(libdata::core::to_u8(237));
+    cesu8.push(libdata::core::to_u8(160));
+    cesu8.push(libdata::core::to_u8(128));
+    bad = bad + expect_core("core: CESU-8 surrogate rejected", not libdata::core::is_valid_utf8([bor]cesu8));
+
+    // Truncated 3-byte sequence (E2 82).
+    var[mut] trunc: vec[u8] = {};
+    trunc.push(libdata::core::to_u8(226));
+    trunc.push(libdata::core::to_u8(130));
+    bad = bad + expect_core("core: truncated UTF-8 rejected", not libdata::core::is_valid_utf8([bor]trunc));
+
+    // Surrogate pair decoding U+D83D U+DE00 -> U+1F600 (128512).
+    var cp: int = libdata::core::decode_surrogate_pair(55357, 56832);
+    var[mut] enc: vec[u8] = {};
+    var enc_ok: bol = libdata::core::encode_utf8_cp([mut, bor]enc, cp);
+    bad = bad + expect_core("core: surrogate pair encodes to 4-byte UTF-8", cp == 128512 and enc_ok and .len(enc) == 4);
+
+    // Reject encoding bare surrogate code point.
+    var[mut] bad_enc: vec[u8] = {};
+    bad = bad + expect_core("core: encode_utf8_cp rejects surrogate", not libdata::core::encode_utf8_cp([mut, bor]bad_enc, 55296));
+
+    // UTF-16 JCS ordering: U+10000 (0xD800 0xDC00) sorts BEFORE U+E000, opposite of UTF-8 byte order.
+    var[mut] u10000_b: vec[u8] = {};
+    var _e1: bol = libdata::core::encode_utf8_cp([mut, bor]u10000_b, 65536);
+    var s_u10000: str = .str_from_bytes([mov]u10000_b);
+    var[mut] ue000_b: vec[u8] = {};
+    var _e2: bol = libdata::core::encode_utf8_cp([mut, bor]ue000_b, 57344);
+    var s_ue000: str = .str_from_bytes([mov]ue000_b);
+    bad = bad + expect_core(
+        "core: utf16_cmp puts U+10000 before U+E000",
+        libdata::core::utf16_cmp(s_u10000, s_ue000) < 0 and libdata::core::str_cmp_bytes(s_u10000, s_ue000) > 0,
+    );
+
+    return bad;
+};
+
+pro test_core_numbers(): int = {
+    var[mut] bad: int = 0;
+
+    // Exact i64::MIN and i64::MAX parsing without overflow.
+    var[mut] min_ok: bol = false;
+    when(libdata::core::parse_i64_strict("-9223372036854775808")) {
+        on(v) { min_ok = v == libdata::core::int_min(); }
+        * {}
+    };
+    bad = bad + expect_core("core: parse i64::MIN exact", min_ok);
+
+    var[mut] max_ok: bol = false;
+    when(libdata::core::parse_i64_strict("9223372036854775807")) {
+        on(v) { max_ok = v == libdata::core::INT_MAX; }
+        * {}
+    };
+    bad = bad + expect_core("core: parse i64::MAX exact", max_ok);
+
+    var[mut] ovf_pos: bol = false;
+    when(libdata::core::parse_i64_strict("9223372036854775808")) { on(_v) { ovf_pos = true; } * {} };
+    var[mut] ovf_neg: bol = false;
+    when(libdata::core::parse_i64_strict("-9223372036854775809")) { on(_v) { ovf_neg = true; } * {} };
+    bad = bad + expect_core("core: i64 overflow rejected", not ovf_pos and not ovf_neg);
+
+    // -0.0 sign bit preservation vs JCS normalization.
+    var nz: flt = libdata::core::neg_zero();
+    bad = bad + expect_core("core: -0.0 sign bit preserved", libdata::core::is_neg_zero(nz));
+    bad = bad + expect_core("core: fmt_float_text(-0.0) == -0.0", libdata::core::fmt_float_text(nz) == "-0.0");
+    bad = bad + expect_core("core: fmt_float_jcs(-0.0) == 0", libdata::core::fmt_float_jcs(nz) == "0");
+
+    // Quiet NaN canonicalization (0x7FF8000000000000 = 9221120237041090560).
+    var weird_nan: flt = .flt_from_bits(0 - 1);
+    var norm_nan: flt = libdata::core::normalize_nan(weird_nan);
+    bad = bad + expect_core("core: NaN canonicalized to 0x7FF8000000000000", .flt_bits(norm_nan) == 9221120237041090560);
+
+    // Shortest IEEE-754 float round-trips including subnormals and boundary exponents.
+    var sub_min: flt = .flt_from_bits(1);
+    var sub_max: flt = .flt_from_bits(4503599627370495);
+    var norm_min: flt = .flt_from_bits(4503599627370496);
+    var flt_max: flt = .flt_from_bits(9218868437227405311);
+    var flt_1e308: flt = .parse_flt("1e-308", 0.0);
+    bad = bad + expect_core("core: float roundtrip 0.0/-0.0/0.1/0.3/pi", check_flt_roundtrip(0.0) and check_flt_roundtrip(nz) and check_flt_roundtrip(0.1) and check_flt_roundtrip(0.3) and check_flt_roundtrip(3.141592653589793));
+    bad = bad + expect_core("core: float roundtrip subnormal min 5e-324", check_flt_roundtrip(sub_min));
+    bad = bad + expect_core("core: float roundtrip subnormal max", check_flt_roundtrip(sub_max));
+    bad = bad + expect_core("core: float roundtrip normal min 2.225e-308", check_flt_roundtrip(norm_min));
+    bad = bad + expect_core("core: float roundtrip 1e-308", check_flt_roundtrip(flt_1e308));
+    bad = bad + expect_core("core: float roundtrip max 1.7976931348623157e308", check_flt_roundtrip(flt_max));
+    bad = bad + expect_core("core: float roundtrip -max", check_flt_roundtrip(0.0 - flt_max));
+
+    // RFC 8785 JCS formatting vectors and exponent-boundary regressions.
+    var f_1e15: flt = .parse_flt("1e15", 0.0);
+    var f_1e16: flt = .parse_flt("1e16", 0.0);
+    var f_1e20: flt = .parse_flt("1e20", 0.0);
+    var f_1e20_prev: flt = .flt_from_bits(.flt_bits(f_1e20) - 1);
+    var f_1e21_prev: flt = .flt_from_bits(.flt_bits(.parse_flt("1e21", 0.0)) - 1);
+    var f_sub_e6: flt = .parse_flt("1.2345678901234567e-6", 0.0);
+    var jcs_1e20_prev: str = libdata::core::fmt_float_jcs(f_1e20_prev);
+    var jcs_1e21_prev: str = libdata::core::fmt_float_jcs(f_1e21_prev);
+    var jcs_sub_e6: str = libdata::core::fmt_float_jcs(f_sub_e6);
+    bad = bad + expect_core("core: JCS 1.0 -> 1", libdata::core::fmt_float_jcs(1.0) == "1");
+    bad = bad + expect_core("core: JCS 1e15 -> 1000000000000000", libdata::core::fmt_float_jcs(f_1e15) == "1000000000000000");
+    bad = bad + expect_core("core: JCS 1e16 -> 10000000000000000", libdata::core::fmt_float_jcs(f_1e16) == "10000000000000000");
+    bad = bad + expect_core("core: JCS 1e20 -> 100000000000000000000", libdata::core::fmt_float_jcs(f_1e20) == "100000000000000000000");
+    bad = bad + expect_core("core: JCS prev(1e20) bit-exact fixed", .flt_bits(.parse_flt(jcs_1e20_prev, 0.0)) == .flt_bits(f_1e20_prev) and std::strn::find(jcs_1e20_prev, "e") < 0);
+    bad = bad + expect_core("core: JCS prev(1e21) bit-exact", .flt_bits(.parse_flt(jcs_1e21_prev, 0.0)) == .flt_bits(f_1e21_prev));
+    bad = bad + expect_core("core: JCS 1.2345678901234567e-6 bit-exact fixed", .flt_bits(.parse_flt(jcs_sub_e6, 0.0)) == .flt_bits(f_sub_e6) and std::strn::find(jcs_sub_e6, "e") < 0);
+    bad = bad + expect_core("core: JCS 1e21 -> 1e+21", libdata::core::fmt_float_jcs(.parse_flt("1e21", 0.0)) == "1e+21");
+    bad = bad + expect_core("core: JCS 1e-6 -> 0.000001", libdata::core::fmt_float_jcs(0.000001) == "0.000001");
+    bad = bad + expect_core("core: JCS 1e-7 -> 1e-7", libdata::core::fmt_float_jcs(0.0000001) == "1e-7");
+    bad = bad + expect_core("core: JCS 5e-324 -> 5e-324", libdata::core::fmt_float_jcs(sub_min) == "5e-324");
+
+    return bad;
+};
+
+pro is_dt_valid_str(s: str): bol = {
+    var _dt: libdata::core::DateTime = libdata::core::datetime_parse(s) || on(_e) {
+        return false;
+    };
+    return libdata::core::datetime_validate([bor]_dt);
+};
+
+pro test_core_datetime_full(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + expect_core("core: dt 2024-02-29 valid", is_dt_valid_str("2024-02-29"));
+    bad = bad + expect_core("core: dt 2000-02-29 valid", is_dt_valid_str("2000-02-29"));
+    bad = bad + expect_core("core: dt 2023-02-29 invalid", not is_dt_valid_str("2023-02-29"));
+    bad = bad + expect_core("core: dt 2100-02-29 invalid", not is_dt_valid_str("2100-02-29"));
+    bad = bad + expect_core("core: dt 2024-04-31 invalid", not is_dt_valid_str("2024-04-31"));
+    bad = bad + expect_core("core: dt leap second 60 valid", is_dt_valid_str("2024-12-31T23:59:60Z"));
+    bad = bad + expect_core("core: dt space separator + offset", is_dt_valid_str("1979-05-27 07:32:00-07:00"));
+    bad = bad + expect_core("core: dt max offset +23:59", is_dt_valid_str("2024-01-01T00:00:00+23:59"));
+    bad = bad + expect_core("core: dt invalid offset +24:00", not is_dt_valid_str("2024-01-01T00:00:00+24:00"));
+    bad = bad + expect_core("core: dt local time with ns", is_dt_valid_str("07:32:00.999999999"));
+    bad = bad + expect_core("core: dt local datetime", is_dt_valid_str("1979-05-27T07:32:00.5"));
+
+    var dt: libdata::core::DateTime = libdata::core::datetime_parse("1979-05-27 00:32:00.500+05:30") || on(_e) {
+        return bad + 1;
+    };
+    bad = bad + expect_core(
+        "core: dt format roundtrip",
+        libdata::core::datetime_format([bor]dt) == "1979-05-27T00:32:00.5+05:30" and dt.offset_minutes == 330 and dt.nanosecond == 500000000,
+    );
+    return bad;
+};
+
+pro test_core_canonical_and_limits(): int = {
+    var[mut] bad: int = 0;
+    var[mut] doc: libdata::core::Doc = libdata::core::doc_new();
+    var sp: libdata::core::Span = libdata::core::span_empty();
+
+    var n_null: int = libdata::core::add_null([mut, bor]doc, sp);
+    var n_true: int = libdata::core::add_bool([mut, bor]doc, true, sp);
+    var n_min: int = libdata::core::add_int([mut, bor]doc, libdata::core::int_min(), sp);
+    var n_nz: int = libdata::core::add_flt([mut, bor]doc, libdata::core::neg_zero(), sp);
+    var n_str: int = libdata::core::add_str([mut, bor]doc, "utf8", sp);
+    var[mut] raw_b: vec[u8] = {};
+    raw_b.push(libdata::core::to_u8(255));
+    raw_b.push(libdata::core::to_u8(254));
+    raw_b.push(libdata::core::to_u8(0));
+    var n_raw: int = libdata::core::add_raw_bytes([mut, bor]doc, [mov]raw_b, sp);
+    var dt: libdata::core::DateTime = libdata::core::datetime_parse("2024-02-29T12:34:56.789Z") || on(_e) {
+        return bad + 1;
+    };
+    var n_dt: int = libdata::core::add_datetime([mut, bor]doc, dt, sp);
+    var n_empty_arr: int = libdata::core::add_array([mut, bor]doc, {}, sp);
+    var n_empty_obj: int = libdata::core::add_object([mut, bor]doc, {}, sp);
+
+    var n_root: int = libdata::core::add_object([mut, bor]doc, {}, sp);
+    libdata::core::object_set([mut, bor]doc, n_root, "z_null", sp, n_null) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]doc, n_root, "a_bool", sp, n_true) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]doc, n_root, "m_min", sp, n_min) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]doc, n_root, "f_nz", sp, n_nz) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]doc, n_root, "s_txt", sp, n_str) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]doc, n_root, "b_raw", sp, n_raw) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]doc, n_root, "d_dt", sp, n_dt) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]doc, n_root, "e_arr", sp, n_empty_arr) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]doc, n_root, "e_obj", sp, n_empty_obj) || on(_e) { bad = bad + 1; };
+    doc.root = n_root;
+
+    var lim: libdata::core::Limits = libdata::core::limits_default();
+    var encoded: vec[u8] = libdata::core::to_canonical_bytes([bor]doc, doc.root, [bor]lim) || on(_e) {
+        return bad + 1;
+    };
+    var decoded: libdata::core::Doc = libdata::core::from_canonical_bytes([bor]encoded, [bor]lim) || on(_e) {
+        return bad + 1;
+    };
+    bad = bad + expect_core("core: canonical binary roundtrip doc_eq", libdata::core::doc_eq([bor]doc, doc.root, [bor]decoded, decoded.root));
+
+    // Verify -0.0 bit preserved through canonical binary codec.
+    var[mut] dec_nz_ok: bol = false;
+    when(libdata::core::get_flt([bor]decoded, decoded.root, "f_nz")) {
+        on(f) { dec_nz_ok = libdata::core::is_neg_zero(f); }
+        * {}
+    };
+    bad = bad + expect_core("core: canonical binary preserves -0.0", dec_nz_ok);
+
+    // Verify non-UTF-8 raw_bytes rejected by as_str but returned by as_raw_bytes.
+    var raw_id: int = libdata::core::get_key([bor]decoded, decoded.root, "b_raw");
+    var[mut] raw_as_str_nil: bol = true;
+    when(libdata::core::as_str([bor]decoded, raw_id)) { on(_s) { raw_as_str_nil = false; } * {} };
+    var[mut] raw_len: int = 0;
+    when(libdata::core::as_raw_bytes([bor]decoded, raw_id)) { on(rb) { raw_len = .len(rb); } * {} };
+    bad = bad + expect_core("core: canonical raw_bytes preserved", raw_as_str_nil and raw_len == 3);
+
+    // Verify sort_object_keys produces sorted order.
+    libdata::core::sort_object_keys([mut, bor]doc, doc.root, true);
+    var ks: vec[str] = libdata::core::keys_of([bor]doc, doc.root);
+    bad = bad + expect_core("core: sort_object_keys orders keys", ks[0] == "a_bool" and ks[.len(ks) - 1] == "z_null");
+
+    // Verify sort_object_keys_jcs sorts U+10000 before U+E000.
+    var[mut] jdoc: libdata::core::Doc = libdata::core::doc_new();
+    var[mut] u10_b: vec[u8] = {};
+    var _je1: bol = libdata::core::encode_utf8_cp([mut, bor]u10_b, 65536);
+    var s_u10: str = .str_from_bytes([mov]u10_b);
+    var[mut] ue0_b: vec[u8] = {};
+    var _je2: bol = libdata::core::encode_utf8_cp([mut, bor]ue0_b, 57344);
+    var s_ue0: str = .str_from_bytes([mov]ue0_b);
+    var jv1: int = libdata::core::add_int([mut, bor]jdoc, 1, sp);
+    var jv2: int = libdata::core::add_int([mut, bor]jdoc, 2, sp);
+    var jobj: int = libdata::core::add_object([mut, bor]jdoc, {}, sp);
+    libdata::core::object_set([mut, bor]jdoc, jobj, s_ue0, sp, jv1) || on(_e) { bad = bad + 1; };
+    libdata::core::object_set([mut, bor]jdoc, jobj, s_u10, sp, jv2) || on(_e) { bad = bad + 1; };
+    libdata::core::sort_object_keys_jcs([mut, bor]jdoc, jobj, false);
+    var jks: vec[str] = libdata::core::keys_of([bor]jdoc, jobj);
+    bad = bad + expect_core("core: sort_object_keys_jcs orders U+10000 before U+E000", jks[0] == s_u10 and jks[1] == s_ue0);
+
+    // Verify Budget alias limit enforcement.
+    var[mut] alim: libdata::core::Limits = libdata::core::limits_default();
+    alim.max_alias_expansions = 2;
+    var[mut] abudget: libdata::core::Budget = libdata::core::budget_new(alim, 10);
+    libdata::core::charge_alias([mut, bor]abudget, sp, "", 0) || on(_e) { bad = bad + 1; };
+    libdata::core::charge_alias([mut, bor]abudget, sp, "", 0) || on(_e) { bad = bad + 1; };
+    var[mut] hit_alias: bol = false;
+    libdata::core::charge_alias([mut, bor]abudget, sp, "", 0) || on(e) {
+        when(e.kind) { is(libdata::core::ErrorKind::LimitAlias) { hit_alias = true; } * {} };
+    };
+    bad = bad + expect_core("core: budget max_alias_expansions enforced", hit_alias);
+
+    // Verify canonical limits enforcement.
+    var[mut] tiny_lim: libdata::core::Limits = libdata::core::limits_default();
+    tiny_lim.max_nodes = 3;
+    var[mut] hit_node_lim: bol = false;
+    var _rej: libdata::core::Doc = libdata::core::from_canonical_bytes([bor]encoded, [bor]tiny_lim) || on(e) {
+        when(e.kind) { is(libdata::core::ErrorKind::LimitNodes) { hit_node_lim = true; } * {} };
+        return bad + expect_core("core: canonical max_nodes enforced", hit_node_lim);
+    };
+    bad = bad + expect_core("core: canonical max_nodes enforced", hit_node_lim);
+    return bad;
+};
+
+pro test_core_all(): int = {
+    var[mut] bad: int = 0;
+    bad = bad + test_core_arena_and_accessors();
+    bad = bad + test_core_utf8_and_surrogates();
+    bad = bad + test_core_numbers();
+    bad = bad + test_core_datetime_full();
+    bad = bad + test_core_canonical_and_limits();
+    return bad;
+};

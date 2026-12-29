@@ -1,0 +1,389 @@
+// Deterministic merge sort for object keys and canonical binary encoding/decoding.
+
+// Non-recursive O(n log n) merge sort over pairs by UTF-8 byte order or UTF-16 JCS order.
+pro sort_pairs_impl(pairs[mut, bor]: vec[Pair], jcs_order: bol): non = {
+    var n: int = .len(pairs);
+    if (n <= 1) { return; };
+    var[mut] aux: vec[Pair] = {};
+    var[mut] i: int = 0;
+    while (i < n) {
+        aux.push(pairs[i]);
+        i = i + 1;
+    };
+    var[mut] width: int = 1;
+    while (width < n) {
+        var[mut] lo: int = 0;
+        while (lo < n) {
+            var mid: int = .min(lo + width, n);
+            var hi: int = .min(lo + width * 2, n);
+            var[mut] l: int = lo;
+            var[mut] r: int = mid;
+            var[mut] dst: int = lo;
+            while (l < mid and r < hi) {
+                var[mut] cmp: int = 0;
+                if (jcs_order) {
+                    cmp = utf16_cmp(pairs[r].key, pairs[l].key);
+                } else {
+                    cmp = str_cmp_bytes(pairs[r].key, pairs[l].key);
+                };
+                if (cmp < 0) {
+                    aux[dst] = pairs[r];
+                    r = r + 1;
+                } else {
+                    aux[dst] = pairs[l];
+                    l = l + 1;
+                };
+                dst = dst + 1;
+            };
+            while (l < mid) { aux[dst] = pairs[l]; l = l + 1; dst = dst + 1; };
+            while (r < hi) { aux[dst] = pairs[r]; r = r + 1; dst = dst + 1; };
+            var[mut] cp: int = lo;
+            while (cp < hi) { pairs[cp] = aux[cp]; cp = cp + 1; };
+            lo = lo + width * 2;
+        };
+        width = width * 2;
+    };
+    return;
+};
+
+pro[exp] sort_pairs_utf8(pairs[mut, bor]: vec[Pair]): non = {
+    sort_pairs_impl(pairs, false);
+    return;
+};
+
+pro[exp] sort_pairs_utf16(pairs[mut, bor]: vec[Pair]): non = {
+    sort_pairs_impl(pairs, true);
+    return;
+};
+
+pro sort_object_keys_inner(doc[mut, bor]: Doc, id: int, recursive: bol, jcs_order: bol): non = {
+    if (id < 0 or id >= .len(doc.nodes)) { return; };
+    var k: int = doc.nodes[id].kind;
+    if (k == KIND_OBJECT) {
+        var[mut] nd: Node = doc.nodes[id];
+        sort_pairs_impl([mut, bor]nd.pairs, jcs_order);
+        var n: int = .len(nd.pairs);
+        doc.nodes[id] = [mov]nd;
+        if (recursive) {
+            var[mut] i: int = 0;
+            while (i < n) {
+                var child: int = doc.nodes[id].pairs[i].val;
+                sort_object_keys_inner(doc, child, true, jcs_order);
+                i = i + 1;
+            };
+        };
+        return;
+    };
+    if (k == KIND_ARRAY and recursive) {
+        var n: int = .len(doc.nodes[id].items);
+        var[mut] i: int = 0;
+        while (i < n) {
+            var child: int = doc.nodes[id].items[i];
+            sort_object_keys_inner(doc, child, true, jcs_order);
+            i = i + 1;
+        };
+    };
+    return;
+};
+
+pro[exp] sort_object_keys(doc[mut, bor]: Doc, id: int, recursive: bol): non = {
+    sort_object_keys_inner(doc, id, recursive, false);
+    return;
+};
+
+pro[exp] sort_object_keys_jcs(doc[mut, bor]: Doc, id: int, recursive: bol): non = {
+    sort_object_keys_inner(doc, id, recursive, true);
+    return;
+};
+
+pro push_hex16_lower(out[mut, bor]: vec[u8], bits: int): non = {
+    var digits: str = "0123456789abcdef";
+    var[mut] shift: int = 60;
+    while (shift >= 0) {
+        var nib: int = .bit_and(.ushr(bits, shift), 15);
+        out.push(to_u8(std::strn::byte_at(digits, nib)));
+        shift = shift - 4;
+    };
+    return;
+};
+
+pro encode_canon_str(out[mut, bor]: vec[u8], s: str): non = {
+    var raw: vec[u8] = .str_bytes(s);
+    out.push(to_u8(115));
+    bytes_push_str(out, std::fmt::int_to_str(.len(raw)));
+    out.push(to_u8(58));
+    bytes_push_vec(out, [bor]raw);
+    return;
+};
+
+pro encode_canon_node(
+    doc[bor]: Doc,
+    id: int,
+    depth: int,
+    limits[bor]: Limits,
+    out[mut, bor]: vec[u8],
+): non / DataError = {
+    check_depth(limits, span_empty(), "", depth) || report;
+    if (id < 0 or id >= .len(doc.nodes)) {
+        report make_error(ErrorKind::IndexOutOfBounds, span_empty(), "", "invalid node id for canonical encoding");
+    };
+    var k: int = doc.nodes[id].kind;
+    when(k) {
+        case(KIND_NULL) {
+            out.push(to_u8(110));
+        }
+        case(KIND_BOOL) {
+            if (doc.nodes[id].bol_val) { out.push(to_u8(116)); }
+            else { out.push(to_u8(102)); };
+        }
+        case(KIND_INT) {
+            out.push(to_u8(105));
+            bytes_push_str(out, std::fmt::int_to_str(doc.nodes[id].int_val));
+            out.push(to_u8(59));
+        }
+        case(KIND_FLT) {
+            out.push(to_u8(100));
+            var f: flt = normalize_nan(doc.nodes[id].flt_val);
+            push_hex16_lower(out, .flt_bits(f));
+            out.push(to_u8(59));
+        }
+        case(KIND_STR) {
+            if (doc.nodes[id].is_raw_bytes) {
+                out.push(to_u8(98));
+                bytes_push_str(out, std::fmt::int_to_str(.len(doc.nodes[id].raw_bytes)));
+                out.push(to_u8(58));
+                bytes_push_vec(out, [bor]doc.nodes[id].raw_bytes);
+            } else {
+                encode_canon_str(out, doc.nodes[id].str_val);
+            };
+        }
+        case(KIND_DATETIME) {
+            out.push(to_u8(68));
+            bytes_push_str(out, datetime_format([bor]doc.nodes[id].dt_val));
+            out.push(to_u8(59));
+        }
+        case(KIND_ARRAY) {
+            out.push(to_u8(108));
+            var n: int = .len(doc.nodes[id].items);
+            var[mut] i: int = 0;
+            while (i < n) {
+                encode_canon_node(doc, doc.nodes[id].items[i], depth + 1, limits, out) || report;
+                i = i + 1;
+            };
+            out.push(to_u8(101));
+        }
+        case(KIND_OBJECT) {
+            out.push(to_u8(109));
+            var[mut] sorted: vec[Pair] = doc.nodes[id].pairs;
+            sort_pairs_utf8([mut, bor]sorted);
+            var n: int = .len(sorted);
+            var[mut] i: int = 0;
+            while (i < n) {
+                encode_canon_str(out, sorted[i].key);
+                encode_canon_node(doc, sorted[i].val, depth + 1, limits, out) || report;
+                i = i + 1;
+            };
+            out.push(to_u8(101));
+        }
+        * {
+            report make_error(ErrorKind::UnsupportedInFormat, span_empty(), "", "unknown node kind");
+        }
+    };
+    check_encoded(limits, span_empty(), "", .len(out)) || report;
+    return;
+};
+
+pro[exp] to_canonical_bytes(doc[bor]: Doc, id: int, limits[bor]: Limits): vec[u8] / DataError = {
+    var[mut] out: vec[u8] = {};
+    encode_canon_node(doc, id, 0, limits, [mut, bor]out) || report;
+    return out;
+};
+
+typ CanonCursor: rec = {
+    pos: int,
+    budget: Budget,
+};
+
+pro canon_read_until(src[bor]: vec[u8], cur[mut, bor]: CanonCursor, end_b: int): str / DataError = {
+    var start: int = cur.pos;
+    var n: int = .len(src);
+    var[mut] i: int = start;
+    while (i < n and u8_to_int(src[i]) != end_b) {
+        i = i + 1;
+    };
+    if (i >= n) {
+        report make_error(ErrorKind::UnexpectedEof, span_make(start, n, 1, 1), "", "canonical data ended unexpectedly");
+    };
+    cur.pos = i + 1;
+    var sl: vec[u8] = bytes_slice(src, start, i);
+    if (not is_valid_utf8([bor]sl)) {
+        report make_error(ErrorKind::InvalidUtf8, span_make(start, i, 1, 1), "", "invalid UTF-8 in canonical header");
+    };
+    return .str_from_bytes([mov]sl);
+};
+
+fun parse_hex64(s: str): opt[int] = {
+    var b: vec[u8] = .str_bytes(s);
+    var n: int = .len(b);
+    if (n != 16) { return nil; };
+    var[mut] acc: int = 0;
+    var[mut] i: int = 0;
+    while (i < n) {
+        var d: int = hex_val(u8_to_int(b[i]));
+        if (d < 0) { return nil; };
+        acc = .bit_or(.shl(acc, 4), d);
+        i = i + 1;
+    };
+    return acc;
+};
+
+pro decode_canon_node(src[bor]: vec[u8], cur[mut, bor]: CanonCursor, doc[mut, bor]: Doc, depth: int): int / DataError = {
+    var sp0: Span = span_make(cur.pos, cur.pos, 1, 1);
+    check_depth([bor]cur.budget.limits, sp0, "", depth) || report;
+    if (cur.pos >= .len(src)) {
+        report make_error(ErrorKind::UnexpectedEof, sp0, "", "canonical data ended unexpectedly");
+    };
+    var tag: int = u8_to_int(src[cur.pos]);
+    cur.pos = cur.pos + 1;
+    var track: bol = cur.budget.limits.track_spans;
+    when(tag) {
+        case(110) {
+            charge_node([mut, bor]cur.budget, sp0, "", 0) || report;
+            return push_null(doc, sp0, track);
+        }
+        case(116) {
+            charge_node([mut, bor]cur.budget, sp0, "", 0) || report;
+            return push_bool(doc, true, sp0, track);
+        }
+        case(102) {
+            charge_node([mut, bor]cur.budget, sp0, "", 0) || report;
+            return push_bool(doc, false, sp0, track);
+        }
+        case(105) {
+            charge_node([mut, bor]cur.budget, sp0, "", 0) || report;
+            var txt: str = canon_read_until(src, cur, 59) || report;
+            var io: opt[int] = parse_i64_strict(txt);
+            when(io) {
+                on(iv) { return push_int(doc, iv, sp0, track); }
+                * { report make_error(ErrorKind::InvalidNumber, sp0, "", "invalid canonical integer"); }
+            };
+        }
+        case(100) {
+            charge_node([mut, bor]cur.budget, sp0, "", 0) || report;
+            var txt: str = canon_read_until(src, cur, 59) || report;
+            var ho: opt[int] = parse_hex64(txt);
+            when(ho) {
+                on(bits) { return push_flt(doc, .flt_from_bits(bits), sp0, track); }
+                * { report make_error(ErrorKind::InvalidNumber, sp0, "", "invalid canonical float bits"); }
+            };
+        }
+        case(115) {
+            var txt: str = canon_read_until(src, cur, 58) || report;
+            var lo: opt[int] = parse_i64_strict(txt);
+            var[mut] slen: int = 0 - 1;
+            when(lo) { on(v) { slen = v; } * {} };
+            if (slen < 0 or cur.pos + slen > .len(src)) {
+                report make_error(ErrorKind::UnexpectedEof, sp0, "", "canonical string truncated");
+            };
+            charge_node([mut, bor]cur.budget, sp0, "", slen) || report;
+            var sl: vec[u8] = bytes_slice(src, cur.pos, cur.pos + slen);
+            cur.pos = cur.pos + slen;
+            if (is_valid_utf8([bor]sl)) {
+                return push_str(doc, .str_from_bytes([mov]sl), sp0, track);
+            };
+            var[mut] nd: Node = node_base(KIND_STR);
+            nd.raw_bytes = [mov]sl;
+            nd.is_raw_bytes = true;
+            return doc_push_node(doc, [mov]nd, sp0, track);
+        }
+        case(98) {
+            var txt: str = canon_read_until(src, cur, 58) || report;
+            var lo: opt[int] = parse_i64_strict(txt);
+            var[mut] blen: int = 0 - 1;
+            when(lo) { on(v) { blen = v; } * {} };
+            if (blen < 0 or cur.pos + blen > .len(src)) {
+                report make_error(ErrorKind::UnexpectedEof, sp0, "", "canonical raw bytes truncated");
+            };
+            charge_node([mut, bor]cur.budget, sp0, "", blen) || report;
+            var sl: vec[u8] = bytes_slice(src, cur.pos, cur.pos + blen);
+            cur.pos = cur.pos + blen;
+            var[mut] nd: Node = node_base(KIND_STR);
+            nd.raw_bytes = [mov]sl;
+            nd.is_raw_bytes = true;
+            return doc_push_node(doc, [mov]nd, sp0, track);
+        }
+        case(68) {
+            charge_node([mut, bor]cur.budget, sp0, "", 0) || report;
+            var txt: str = canon_read_until(src, cur, 59) || report;
+            var dt: DateTime = datetime_parse(txt) || report;
+            return push_datetime(doc, dt, sp0, track);
+        }
+        case(108) {
+            charge_node([mut, bor]cur.budget, sp0, "", 0) || report;
+            var[mut] items: vec[int] = {};
+            while (cur.pos < .len(src) and u8_to_int(src[cur.pos]) != 101) {
+                var cid: int = decode_canon_node(src, cur, doc, depth + 1) || report;
+                items.push(cid);
+            };
+            if (cur.pos >= .len(src)) {
+                report make_error(ErrorKind::UnexpectedEof, sp0, "", "unterminated canonical array");
+            };
+            cur.pos = cur.pos + 1;
+            return push_array(doc, [mov]items, sp0, track);
+        }
+        case(109) {
+            charge_node([mut, bor]cur.budget, sp0, "", 0) || report;
+            var[mut] pairs: vec[Pair] = {};
+            while (cur.pos < .len(src) and u8_to_int(src[cur.pos]) != 101) {
+                if (u8_to_int(src[cur.pos]) != 115) {
+                    report make_error(ErrorKind::Syntax, sp0, "", "canonical object key must be string");
+                };
+                cur.pos = cur.pos + 1;
+                var klen_txt: str = canon_read_until(src, cur, 58) || report;
+                var klo: opt[int] = parse_i64_strict(klen_txt);
+                var[mut] klen: int = 0 - 1;
+                when(klo) { on(v) { klen = v; } * {} };
+                if (klen < 0 or cur.pos + klen > .len(src)) {
+                    report make_error(ErrorKind::UnexpectedEof, sp0, "", "canonical key truncated");
+                };
+                charge_bytes([mut, bor]cur.budget, sp0, "", klen) || report;
+                var kb: vec[u8] = bytes_slice(src, cur.pos, cur.pos + klen);
+                cur.pos = cur.pos + klen;
+                if (not is_valid_utf8([bor]kb)) {
+                    report make_error(ErrorKind::InvalidUtf8, sp0, "", "canonical key is not valid UTF-8");
+                };
+                var kstr: str = .str_from_bytes([mov]kb);
+                if (cur.pos >= .len(src) or u8_to_int(src[cur.pos]) == 101) {
+                    report make_error(ErrorKind::UnexpectedEof, sp0, "", "canonical object key missing value");
+                };
+                var vid: int = decode_canon_node(src, cur, doc, depth + 1) || report;
+                var p: Pair = { key = kstr, key_span = sp0, val = vid };
+                pairs.push([mov]p);
+                check_keys([bor]cur.budget.limits, sp0, "", .len(pairs)) || report;
+            };
+            if (cur.pos >= .len(src)) {
+                report make_error(ErrorKind::UnexpectedEof, sp0, "", "unterminated canonical object");
+            };
+            cur.pos = cur.pos + 1;
+            return push_object(doc, [mov]pairs, sp0, track);
+        }
+        * {
+            report make_error(ErrorKind::Syntax, sp0, "", "unknown canonical tag");
+        }
+    };
+    report make_error(ErrorKind::Syntax, sp0, "", "unknown canonical tag");
+};
+
+pro[exp] from_canonical_bytes(src[bor]: vec[u8], limits[bor]: Limits): Doc / DataError = {
+    if (.len(src) > limits.max_bytes) {
+        report make_error(ErrorKind::LimitBytes, span_empty(), "", "canonical input exceeds max_bytes");
+    };
+    var[mut] doc: Doc = doc_new();
+    var[mut] cur: CanonCursor = { pos = 0, budget = budget_new(limits, .len(src)) };
+    var root: int = decode_canon_node(src, [mut, bor]cur, [mut, bor]doc, 0) || report;
+    if (cur.pos != .len(src)) {
+        report make_error(ErrorKind::Syntax, span_make(cur.pos, .len(src), 1, 1), "", "trailing bytes after canonical value");
+    };
+    doc.root = root;
+    return doc;
+};
