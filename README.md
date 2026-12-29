@@ -1,6 +1,6 @@
 # libdata
 
-Pure-FOL structured data codecs (JSON, JSON5/JSONC, TOML, YAML, INI, CSV/TSV) with span-preserving parsing, query, merge, and canonical formatting + companion CLI. Zero external dependencies beyond FOL's bundled `std`.
+Pure-FOL structured data codecs (JSON, JSON5/JSONC, TOML, YAML, INI, CSV/TSV) with span-preserving parsing, query, merge, and canonical formatting. Zero external dependencies beyond FOL's bundled `std`.
 
 ## Usage
 
@@ -24,7 +24,7 @@ oslo make fmt       # format all FOL files
 oslo make check     # typecheck and verify proofs
 oslo make test      # run test suite
 oslo make verify    # fmt-check + check + test
-oslo make build     # build static library + CLI into .fol/install/
+oslo make build     # build static library into .fol/install/
 ```
 
 ## License
