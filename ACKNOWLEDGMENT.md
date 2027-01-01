@@ -1,6 +1,6 @@
 # Acknowledgments
 
-`libdata` is a pure-FOL (`fol 0.8.x`, `fol_model = "memo"`) structured text data
+`libdata` is a pure-FOL (`fol` 0.11.1 or newer, `fol_model = "memo"`) structured text data
 library with zero external dependencies beyond bundled `std`. Its grammars,
 edge-case semantics, security hardening, and conformance test matrices are
 grounded in the following published standards, conformance suites, and reference

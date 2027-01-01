@@ -1,6 +1,6 @@
 # libdata
 
-Pure-FOL (`fol 0.8.x`, `fol_model = "memo"`, zero external dependencies beyond bundled `std`) structured text data library providing a single arena-backed, span-preserving DOM, streaming pull readers, canonical formatters, query engines, and structural patch/merge/diff primitives across **JSON (RFC 8259)**, **JSONC / JSON5**, **TOML 1.0**, **YAML 1.2.2 Core Schema**, **INI**, and **CSV / TSV (RFC 4180)**.
+Pure-FOL (`fol` 0.11.1 or newer, `fol_model = "memo"`, zero external dependencies beyond bundled `std`) structured text data library providing a single arena-backed, span-preserving DOM, streaming pull readers, canonical formatters, query engines, and structural patch/merge/diff primitives across **JSON (RFC 8259)**, **JSONC / JSON5**, **TOML 1.0**, **YAML 1.2.2 Core Schema**, **INI**, and **CSV / TSV (RFC 4180)**.
 
 ## Modules
 

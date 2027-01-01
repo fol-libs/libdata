@@ -1,6 +1,6 @@
 # Overview & Architecture
 
-`libdata` is a pure-FOL (`fol 0.8.x`, `fol_model = "memo"`, zero external dependencies beyond bundled `std`) structured text data library designed as the single structured-data foundation for the FOL ecosystem.
+`libdata` is a pure-FOL (`fol` 0.11.1 or newer, `fol_model = "memo"`, zero external dependencies beyond bundled `std`) structured text data library designed as the single structured-data foundation for the FOL ecosystem.
 
 ## Design Pillars
 
