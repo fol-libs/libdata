@@ -27,7 +27,7 @@ build.add_dep({
     alias = "libdata",
     source = "git",
     target = "git+https://github.com/fol-libs/libdata.git",
-    version = "tag:v0.1.0",
+    version = "tag:v0.1.1",
 });
 ```
 

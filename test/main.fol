@@ -12,7 +12,7 @@ pro[] expect_true(label: str, ok: bol): int = {
 
 pro[] main(): int = {
     var[mut] bad: int = 0;
-    bad = bad + expect_true("libdata version is non-empty", libdata::VERSION == "0.1.0");
+    bad = bad + expect_true("libdata version is non-empty", libdata::VERSION == "0.1.1");
     bad = bad + test_core_all();
     bad = bad + test_json_all();
     bad = bad + test_toml_all();

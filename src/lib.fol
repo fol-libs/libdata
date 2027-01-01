@@ -10,7 +10,7 @@ use[exp] csv: loc = {"csv"};
 use[exp] query: loc = {"query"};
 use[exp] merge: loc = {"merge"};
 
-con[exp] VERSION: str = "0.1.0";
+con[exp] VERSION: str = "0.1.1";
 
 fun ascii_lower(s: str): str = {
     var b: vec[u8] = .str_bytes(s);
